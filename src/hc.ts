@@ -41,6 +41,10 @@ export interface HcClientOptions {
   session?: string;
   /** The protocol generation we speak. */
   generation?: number;
+  /** Optional connection-attempt deadline for clients owned by Events. */
+  helloTimeoutMs?: number;
+  onNotification?: (method: string, params: unknown) => void;
+  onClose?: (error: Error) => void;
 }
 
 export interface HelloResult {
@@ -74,11 +78,12 @@ export class HcClient {
   /** Connect (or reuse the live connection) and return the handshake. */
   connect(): Promise<HelloResult> {
     if (this.ready) return this.ready;
-    this.ready = this.start().catch((e) => {
-      this.ready = null;
+    const ready = this.start().catch((e) => {
+      if (this.ready === ready) this.ready = null;
       throw e;
     });
-    return this.ready;
+    this.ready = ready;
+    return ready;
   }
 
   private async start(): Promise<HelloResult> {
@@ -99,8 +104,9 @@ export class HcClient {
     });
 
     const rl = createInterface({ input: child.stdout });
-    rl.on("line", (line) => this.onLine(line));
+    rl.on("line", (line) => { if (this.child === child) this.onLine(line); });
     createInterface({ input: child.stderr }).on("line", (line) => {
+      if (this.child !== child) return;
       this.stderrTail.push(line);
       if (this.stderrTail.length > 20) this.stderrTail.shift();
     });
@@ -117,11 +123,35 @@ export class HcClient {
         p.reject(new Error(`${p.method}: connection to herdr-core lost: ${why}`));
       }
       this.pending.clear();
+      this.opts.onClose?.(new Error(why));
     });
 
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await spawned;
+      const handshake = (async () => {
+        await spawned;
+        if (this.child !== child) throw new Error("connection closed");
+        return (await this.rawCall(child, "hello", {
+          generation: this.opts.generation ?? 1,
+        })) as HelloResult;
+      })();
+      const hello = this.opts.helloTimeoutMs === undefined ? await handshake : await Promise.race([
+        handshake,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("hello: timed out")), this.opts.helloTimeoutMs);
+        }),
+      ]);
+      if (this.child !== child) throw new Error("connection closed");
+      this.hello = hello;
+      return hello;
     } catch (e) {
+      if (this.child === child) {
+        this.child = null;
+        this.hello = null;
+        for (const p of this.pending.values()) p.reject(new Error(`${p.method}: connection closed`));
+        this.pending.clear();
+        child.kill();
+      }
       const err = e as NodeJS.ErrnoException;
       if (err.code === "ENOENT") {
         throw new Error(
@@ -129,25 +159,24 @@ export class HcClient {
             `Install Herdr (https://herdr.dev) or set HERDR_MCP_HC to the hc binary.`,
         );
       }
-      throw err;
+      throw e;
+    } finally {
+      clearTimeout(timer);
     }
-
-    const hello = (await this.rawCall(child, "hello", {
-      generation: this.opts.generation ?? 1,
-    })) as HelloResult;
-    this.hello = hello;
-    return hello;
   }
 
   private onLine(line: string) {
     if (!line.trim()) return;
-    let msg: { id?: number; result?: unknown; error?: HcError };
+    let msg: { id?: number; method?: string; params?: unknown; result?: unknown; error?: HcError };
     try {
       msg = JSON.parse(line);
     } catch {
       return; // not ours: hc may print a note
     }
-    if (typeof msg.id !== "number") return; // a notification; events aren't subscribed here
+    if (typeof msg.id !== "number") {
+      if (typeof msg.method === "string") this.opts.onNotification?.(msg.method, msg.params);
+      return;
+    }
     const p = this.pending.get(msg.id);
     if (!p) return;
     this.pending.delete(msg.id);
@@ -155,23 +184,34 @@ export class HcClient {
     else p.resolve(msg.result);
   }
 
-  private rawCall(child: ChildProcessWithoutNullStreams, method: string, params: unknown): Promise<unknown> {
+  private rawCall(child: ChildProcessWithoutNullStreams, method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { method, resolve, reject });
+      const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${method}: timed out`));
+      }, timeoutMs);
+      this.pending.set(id, { method, resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
       const ok = child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
       if (!ok) child.stdin.once("drain", () => {});
     });
   }
 
   /** Call a herdr-core method. Null and undefined params are dropped. */
-  async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-    await this.connect();
+  async call<T = unknown>(method: string, params: Record<string, unknown> = {}, options: { timeoutMs?: number } = {}): Promise<T> {
+    const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await (deadline === undefined ? this.connect() : Promise.race([
+        this.connect(),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${method}: timed out`)), Math.max(0, deadline - Date.now())); }),
+      ]));
+    } finally { clearTimeout(timer); }
     const child = this.child;
     if (!child) throw new Error(`${method}: not connected to herdr-core`);
     const clean: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) clean[k] = v;
-    return (await this.rawCall(child, method, clean)) as T;
+    return (await this.rawCall(child, method, clean, deadline === undefined ? undefined : Math.max(0, deadline - Date.now()))) as T;
   }
 
   close() {
@@ -179,6 +219,8 @@ export class HcClient {
     this.child = null;
     this.ready = null;
     this.hello = null;
+    for (const p of this.pending.values()) p.reject(new Error(`${p.method}: connection closed`));
+    this.pending.clear();
     if (child) {
       child.stdin.end();
       child.kill();

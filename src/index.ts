@@ -2,8 +2,9 @@
 // herdr-mcp: an MCP server for Herdr. Terminals, agents, files and machines go through
 // herdr-core's JSON-RPC API (`hc connect`); the window goes through `herdr-app`.
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { TerminalEvents, registerEvents } from "./events.js";
 import { z } from "zod";
 import { HcClient, HcRpcError } from "./hc.js";
 import { parseOutput, runApp } from "./app.js";
@@ -53,7 +54,9 @@ const onArg = z.string().optional().describe("Another machine (see herdr_machine
 const cwdArg = z.string().optional().describe("Working directory. Default: the core's; on another machine, its home.");
 const timeoutArg = z.number().optional().describe("Seconds before the wait checks in, leaving it running (default 180).");
 
-const server = new McpServer({ name: "herdr", version: VERSION }, { instructions: INSTRUCTIONS });
+function createServer(ctx: { era: "legacy" | "modern" }) {
+const eventsEnabled = process.env.HERDR_MCP_EVENTS === "1" && ctx.era === "modern";
+const server = new McpServer({ name: "herdr", version: VERSION }, { instructions: INSTRUCTIONS + (eventsEnabled ? "\n\nWhen using MCP Events, bootstrap events/poll or wait for events/stream active before starting helpers. Terminal scopes use Core addresses from herdr_list." : "") });
 
 // ---------------------------------------------------------------------------
 // Terminals
@@ -67,7 +70,7 @@ server.registerTool(
       "Live terminals on this machine and every connected machine, with their status, cwd, labels and parent. Includes the user's other work, not just yours.",
     inputSchema: {
       all: z.boolean().optional().describe("Include finished terminals."),
-      labels: z.record(z.string()).optional().describe("Only terminals carrying all of these labels."),
+      labels: z.record(z.string(), z.string()).optional().describe("Only terminals carrying all of these labels."),
     },
   },
   guard(async ({ all, labels }) => json(await hc.call("terminal.list", { all, labels }))),
@@ -100,8 +103,8 @@ server.registerTool(
       name: z.string().optional().describe("Unique among live terminals: 1-32 of a-z 0-9 - _ ."),
       cwd: cwdArg,
       on: onArg,
-      env: z.record(z.string()).optional().describe("Environment on top of the core's."),
-      labels: z.record(z.string()).optional().describe("Free-form labels. herdr.space=<id> shows it in the window."),
+      env: z.record(z.string(), z.string()).optional().describe("Environment on top of the core's."),
+      labels: z.record(z.string(), z.string()).optional().describe("Free-form labels. herdr.space=<id> shows it in the window."),
       background: z.boolean().optional().describe("Return as soon as it runs (default true). False: wait like a shell and include its output."),
       timeout: timeoutArg,
       outlive_parent: z.boolean().optional().describe("Keep running when the caller's terminal ends."),
@@ -275,7 +278,7 @@ server.registerTool(
   {
     title: "Label a terminal",
     description: "Set or remove labels (free-form key=value). An empty string removes a label.",
-    inputSchema: { terminal: terminalArg, labels: z.record(z.string()) },
+    inputSchema: { terminal: terminalArg, labels: z.record(z.string(), z.string()) },
   },
   guard(async ({ terminal, labels }) => json(await hc.call("terminal.label", { terminal, labels }))),
 );
@@ -325,7 +328,7 @@ server.registerTool(
       line: z.string().optional().describe("A shell line instead of argv."),
       cwd: cwdArg,
       on: onArg,
-      env: z.record(z.string()).optional(),
+      env: z.record(z.string(), z.string()).optional(),
       input: z.string().optional().describe("Text for its stdin."),
       timeout: z.number().optional().describe("Seconds before it is ended (default 60, at most 600)."),
     },
@@ -428,12 +431,12 @@ server.registerTool(
       "server.stop and server.restart are refused: they affect every terminal the user has.",
     inputSchema: {
       method: z.string(),
-      params: z.record(z.unknown()).optional(),
+      params: z.record(z.string(), z.unknown()).optional(),
     },
   },
   guard(async ({ method, params }) => {
     if (method === "server.stop" || method === "server.restart") throw new Error(`${method} is refused: it would affect every terminal the user has. Ask them to run \`hc server ${method.split(".")[1]}\` themselves.`);
-    if (method === "terminal.attach" || method === "events.subscribe") throw new Error(`${method} needs a streaming connection; use herdr_read / herdr_wait instead.`);
+    if (method === "terminal.attach" || method === "events.subscribe") throw new Error(`${method} needs a streaming connection; use herdr_read / herdr_wait${eventsEnabled ? " or the MCP Events extension" : ""} instead.`);
     return json(await hc.call(method, params ?? {}));
   }),
 );
@@ -495,7 +498,7 @@ server.registerTool(
       "New spaces and tabs are shown immediately: only create them when the user asks, and give them explicit names.",
     inputSchema: {
       command: z.string().describe("The command name, e.g. tab.new."),
-      args: z.record(z.unknown()).optional().describe("Its arguments as an object."),
+      args: z.record(z.string(), z.unknown()).optional().describe("Its arguments as an object."),
     },
   },
   guard(async ({ command, args }) => {
@@ -525,19 +528,24 @@ server.registerTool(
 
 // ---------------------------------------------------------------------------
 
-async function main() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+if (eventsEnabled) registerEvents(server, events);
+return server;
+}
+
+const events = new TerminalEvents(caller, new HcClient({ helloTimeoutMs: 5000 }));
+function main() {
+  const handle = serveStdio(createServer);
+  let stopping = false;
   const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    events.close();
     hc.close();
-    process.exit(0);
+    void handle.close();
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   process.stdin.on("close", stop);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+main();

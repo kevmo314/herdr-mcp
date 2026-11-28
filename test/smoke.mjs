@@ -1,7 +1,7 @@
 // Smoke test: start the built server over stdio, list tools, and call a few read-only
 // ones against the local herdr-core. Needs `hc` on PATH and a running core.
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 

@@ -56,6 +56,8 @@ claude mcp add herdr -- npx -y herdr-mcp
 | `HERDR_MCP_APP` | The `herdr-app` binary (default: `herdr-app` on `PATH`) |
 | `HC_SESSION` | The hc session to reach, as for `hc` itself |
 | `HC_TERMINAL_ID` | Set automatically inside a Herdr terminal. Passed as the caller, so terminals you start are your children and `herdr_wait` with `children` works. |
+| `HERDR_MCP_EVENTS` | `1` turns on [Events (experimental)](#events-experimental) for clients on MCP `2026-07-28`. Off by default. |
+| `HC_HEARTBEAT_MS` | Events only: the Core heartbeat interval the bridge expects (default and minimum `15000`, Core's default). The feed reconnects after three missed heartbeats. If your Core uses a longer heartbeat, set the same value here; the bridge cannot read it from Core. |
 
 ## Tools
 
@@ -105,6 +107,44 @@ Every one of these takes `on` to target a machine from `herdr_machines` (`hc mac
 | `herdr_app_do` | Run one: `space.new`, `tab.new`, `pane.split`, `agent.focus`, `tab.select`, ... |
 | `herdr_app_shot` | Save the window's last frame as a PNG |
 
+## Events (experimental)
+
+With `HERDR_MCP_EVENTS=1`, clients on MCP `2026-07-28` can subscribe to helper status
+changes through the [Events extension](https://modelcontextprotocol.io/extensions/events/overview)
+(`io.modelcontextprotocol/events`, Beta,
+[normative spec](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx)).
+It is advertised only in `server/discover`; other clients are not offered it and keep the same tools, `herdr_wait` included.
+
+`events/list` offers one event, `terminal.status`, for a terminal that becomes `idle`, `done`,
+`blocked` or `error`, changes blocked kind, exits, is lost, or is restarted. The payload names the terminal, its machine
+and parent, and the change; finished and lost events include exit reason and signal when available.
+Read details with `herdr_get` or `herdr_read`.
+
+Arguments name exactly one scope:
+
+- `{"terminal": "<id>"}`: one terminal by its Core address (`t3` or `m2/t1`), as returned by `herdr_run` or `herdr_list`; it is not checked against Core, so a terminal just started can be polled at once.
+- `{"children": true}`: the caller's (`HC_TERMINAL_ID`) direct children, on any machine.
+
+Replay: a `null` cursor starts from now. A stored cursor replays from an in-memory buffer of recent
+occurrences, including retained matches after a gap or terminal removal. `truncated: true` means events may be missing: the bridge restarted, Core
+reconnected or reported missed events, Core or a machine is unobserved or disconnected, a connected
+machine disappeared, or the cursor fell behind the buffer. Cursor polls stay truncated while coverage is uncertain and report a gap once
+more after recovery. Resync with `herdr_list` / `herdr_get` and continue from the returned cursor.
+Replay can repeat events; deduplicate using `eventId`. Machine state affects only `children`
+(any machine) and the machine-qualified scope's own machine, so `m2/t1` ignores `m3`; a local terminal is truncated only by a gap in Core's own
+feed, and a failed machine check is uncertainty for every machine-qualified scope. Machine state is sampled, so a short remote outage may go unnoticed if Core does not report it.
+A `done` status and a later `finished` event are separate occurrences; the latter carries exit details.
+
+Bootstrap polling or wait for the stream's `active` notification before launching helpers; the
+feed starts on the first poll or stream request, so earlier fast completions cannot be replayed.
+
+Delivery: `events/poll`, and `events/stream` (push) where `events/list` lists `push`. Webhook is
+not offered.
+
+Client support: see the [MCP client matrix](https://modelcontextprotocol.io/extensions/client-matrix).
+The server protocol is checked with synthetic fixtures; interoperability with specific clients has
+not been verified.
+
 ## How an agent is meant to use it
 
 The server's instructions (sent to the client on connect) follow `hc --skill`:
@@ -124,7 +164,8 @@ The server's instructions (sent to the client on connect) follow `hc --skill`:
 ```sh
 npm install
 npm run dev          # tsx src/index.ts
-npm test             # build, then a stdio smoke test against the local core
+npm test             # build and run the synthetic Core fixtures
+npm run test:live    # build and run the smoke test against the local core
 ```
 
 `src/hc.ts` is the `hc connect` JSON-RPC client, `src/app.ts` wraps the `herdr-app` CLI, and
