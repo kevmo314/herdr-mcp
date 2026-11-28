@@ -138,8 +138,11 @@ export class TerminalEvents {
       } else this.bus.emit("change", "coverage");
     }).catch(() => {
       if (this.stopped) return;
+      const prev = this.machines;
       this.machines = null;
-      this.bus.emit("change", "coverage");
+      if (!prev) return void this.bus.emit("change", "coverage");
+      this.gap(false);
+      for (const name of prev.keys()) this.marks.set(name, this.gen);
     }).finally(() => { this.probing = null; });
     return this.probing;
   }
@@ -154,9 +157,10 @@ export class TerminalEvents {
     return m === null || (scope.machine === null ? [...m.values()].includes(false) : m.get(scope.machine) !== true);
   }
   // The newest gap a cursor for this scope must have seen: feed-wide ones, plus its own machine's health.
+  // A machine without a mark has disappeared or was never seen, so any gap may be its own.
   private watermark(scope: Scope) {
     if (!scope.remote) return this.feedGap;
-    return scope.machine === null ? this.gen : Math.max(this.feedGap, this.marks.get(scope.machine) ?? 0);
+    return scope.machine === null ? this.gen : Math.max(this.feedGap, this.marks.get(scope.machine) ?? this.gen);
   }
 
   private seed(terminals: unknown) {

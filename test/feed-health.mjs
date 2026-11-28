@@ -71,7 +71,22 @@ if (scenario === "fresh") {
     assert.equal((await poll(m2, c2)).truncated, false, "m3 recovery does not reach m2/t1");
     const m3Scope = { name, arguments: { terminal: "m3/t1" } };
     const c3 = cursorOf(m3Scope);
+    const live = (args, cursor) => {
+      const abort = new AbortController(), sent = [];
+      const mcpReq = { ...ctx.mcpReq, id: 8, signal: abort.signal, notify: async (n) => { sent.push(n); } };
+      return { sent, done: handlers["events/stream"]({ name, arguments: args, cursor }, { mcpReq }), abort };
+    };
+    const gone = live(m3Scope.arguments, feed.cursor(feed.scope(m3Scope.arguments)));
+    const kept = live(m2.arguments, c2);
+    await tick();
     inventory = ["m2"];
+    await feed.probe(true);
+    await tick();
+    gone.abort.abort(); kept.abort.abort();
+    await Promise.all([gone.done, kept.done]);
+    const actives = (sent) => sent.filter((n) => n.method === "notifications/events/active").map((n) => n.params.truncated);
+    assert.deepEqual(actives(gone.sent), [false, true], "push reports the gap when its machine disappears");
+    assert.deepEqual(actives(kept.sent), [false], "known m2 ignores m3's disappearance");
     assert.equal((await poll(m3Scope, c3)).truncated, true, "an absent machine truncates its own scope");
     assert.equal((await poll(m2, c2)).truncated, false);
     assert.ok(!feed.marks.has("m3"), "bookkeeping follows the current inventory");
@@ -81,6 +96,11 @@ if (scenario === "fresh") {
     await feed.probe(true);
     c2 = (await poll(m2, c2)).cursor;
     fail = true;
+    await feed.probe(true);
+    const failedAt = feed.gen;
+    assert.equal(feed.marks.get("m2"), failedAt, "a failed probe marks every known machine once");
+    await feed.probe(true);
+    assert.equal(feed.gen, failedAt, "repeated failures do not add gaps");
     assert.equal((await poll(m2, c2)).truncated, true, "a failed probe is shared uncertainty");
     fail = false;
     assert.equal((await poll(m2, c2)).truncated, true, "recovery from unknown health reports a gap");
