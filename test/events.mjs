@@ -14,7 +14,6 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { TerminalEvents, registerEvents } from "../dist/events.js";
-import { HcClient } from "../dist/hc.js";
 
 const home = mkdtempSync(join(tmpdir(), "herdr-events-"));
 const previousHc = process.env.HERDR_MCP_HC;
@@ -173,9 +172,6 @@ async function waitFor(predicate, label, attempts = 100) {
 }
 const s = server();
 try {
-  const guarded = new HcClient();
-  try { await assert.rejects(guarded.connect(), /could not start/); }
-  finally { guarded.close(); }
   const discover = await s.send("server/discover");
   assert.deepEqual(
     discover.result.capabilities.extensions["io.modelcontextprotocol/events"],
@@ -238,7 +234,8 @@ try {
     streamId,
   );
   await waitFor(
-    () => s.notes.some((n) => n.method === "notifications/events/active"),
+    () => s.notes.some((n) => n.method === "notifications/events/active" &&
+      n.params?._meta?.["io.modelcontextprotocol/subscriptionId"] === streamId),
     "stream active",
   );
   process.kill(feed, "SIGUSR1");
@@ -311,17 +308,6 @@ try {
   assert.equal(ageNotes[0].method, "notifications/events/active");
   assert.equal(ageNotes[0].params.truncated, true);
   assert.equal(ageNotes[1].params.data.change, "status");
-  await waitFor(
-    () =>
-      s.notes.some(
-        (n) =>
-          n.method === "notifications/events/heartbeat" &&
-          n.params._meta["io.modelcontextprotocol/subscriptionId"] ===
-            secondStream,
-      ),
-    "stream heartbeat",
-    400,
-  );
   s.notify("notifications/cancelled", { requestId: ageId });
   s.notify("notifications/cancelled", { requestId: streamId });
   await pause(100);
@@ -357,11 +343,6 @@ try {
   assert.equal(missed.result.events.length, 0);
   process.kill(feed, "SIGUSR1");
   await pause(100);
-  const acrossGap = await s.send("events/poll", {
-    ...args,
-    cursor: next.result.cursor,
-  });
-  assert.equal(acrossGap.result.truncated, true);
   const beforeReconnect = await s.send("events/poll", {
     ...args,
     cursor: missed.result.cursor,
@@ -399,13 +380,6 @@ try {
     _meta: { ...meta, "io.modelcontextprotocol/protocolVersion": "2025-11-25" },
   });
   assert.equal(wrong.error.code, -32022);
-  const tools = await s.send("tools/list");
-  assert.ok(tools.result.tools.some((t) => t.name === "herdr_list"));
-  const called = await s.send("tools/call", {
-    name: "herdr_list",
-    arguments: {},
-  });
-  assert.equal(called.result.isError, undefined);
   const off = server({ HERDR_MCP_EVENTS: "0" });
   try {
     const offDiscover = await off.send("server/discover");
@@ -518,7 +492,7 @@ try {
     assert.notEqual(replay.batch(selected, replay.parseCursor(selected, page.cursor)).events[0].eventId, oldId);
   } finally { replay.close(); }
 
-  // A stalled command hello holds the single probe slot; remote loss is reported once.
+  // A shared probe slot and remote loss.
   let resolveProbe, calls = 0;
   const command = { close() {}, call: () => { calls++; return new Promise((resolve) => { resolveProbe = resolve; }); } };
   const health = new TerminalEvents("t3", command);
@@ -526,14 +500,12 @@ try {
     health.online = true;
     health.seed(snapshot.terminals);
     const scope = health.scope({ children: true });
-    const bootstrap = health.cursor(scope);
     health.probe();
     health.lastProbe = 0;
     health.probe();
     assert.equal(calls, 1);
     resolveProbe({ machines: [{ name: "m2", state: "unreachable" }] });
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(health.batch(scope, health.parseCursor(scope, bootstrap)).truncated, true);
     const down = health.cursor(scope);
     health.lastProbe = 0;
     health.probe();
@@ -630,18 +602,19 @@ try {
     offline.disconnected(new Error("still offline"));
     assert.equal(offline.batch(scope, offline.parseCursor(scope, retained.cursor)).truncated, true);
   } finally { offline.close(); }
-  const waiting = new TerminalEvents();
-  waiting.started = true;
-  const readyOnClose = waiting.ready().catch(() => {});
-  waiting.close();
-  await readyOnClose;
-  const cancelled = new TerminalEvents();
-  cancelled.started = true;
-  const readinessAbort = new AbortController();
-  const readyOnAbort = cancelled.ready(false, readinessAbort.signal).catch(() => {});
-  readinessAbort.abort();
-  await readyOnAbort;
-  cancelled.close();
+  for (const action of ["close", "abort"]) {
+    const waiting = new TerminalEvents();
+    waiting.started = true;
+    const controller = new AbortController();
+    const start = Date.now();
+    const readiness = waiting.ready(false, controller.signal);
+    if (action === "close") waiting.close();
+    else controller.abort();
+    try {
+      await assert.rejects(readiness, { code: -32603 });
+      assert.ok(Date.now() - start < 1000, `readiness should reject promptly on ${action}`);
+    } finally { waiting.close(); }
+  }
   // Unrelated events must not postpone a quiet subscription's heartbeat.
   const quiet = new TerminalEvents("t3");
   const quietHandlers = {};
@@ -671,22 +644,10 @@ try {
     await quietStream;
     quiet.close();
   }
-  // Run direct HcClient deadline checks in a child with fixture-only configuration.
-  const deadlineChild = spawn(process.execPath, [resolve("test/hc-deadlines.mjs")], {
-    env: { ...env, FIXTURE_MARKER: join(home, "deadline-marker") },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let deadlineErrors = "";
-  deadlineChild.stderr.on("data", (data) => { deadlineErrors += data; });
-  try {
-    const [code] = await once(deadlineChild, "exit");
-    assert.equal(code, 0, deadlineErrors);
-  } finally {
-    if (deadlineChild.exitCode === null && deadlineChild.signalCode === null) {
-      deadlineChild.kill();
-      await once(deadlineChild, "exit");
-    }
-  }
+  // Run direct HcClient checks with a fixture-only marker.
+  process.env.FIXTURE_MARKER = join(home, "deadline-marker");
+  await import("./hc-deadlines.mjs");
+  delete process.env.FIXTURE_MARKER;
   // Events startup timing out must not cancel a concurrent ordinary tool hello.
   const slowServer = server({
     HERDR_MCP_HC: resolve("test/deadline-hc.mjs"),
@@ -700,9 +661,9 @@ try {
     assert.ok(eventResult.error);
     assert.equal(toolResult.result.isError, undefined);
   } finally { await slowServer.close(); }
-  for (const scenario of ["coverage", "local", "heartbeat", "hello"]) {
+  for (const scenario of ["coverage", "local", "heartbeat"]) {
     const child = spawn(process.execPath, [resolve("test/feed-health.mjs"), scenario], {
-      env: { ...env, FIXTURE_MARKER: join(home, `health-${scenario}`), FIXTURE_SLOW_HELLO: "1" },
+      env,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let errors = "";

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { HcClient } from "../dist/hc.js";
+const guarded = new HcClient({ bin: resolve("test/nonexistent-hc") });
+try { await assert.rejects(guarded.connect(), /could not start/); }
+finally { guarded.close(); }
 const client = new HcClient({ bin: resolve("test/deadline-hc.mjs"), helloTimeoutMs: 5000 });
 try {
   const start = Date.now();
