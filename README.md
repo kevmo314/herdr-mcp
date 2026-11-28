@@ -127,8 +127,8 @@ Arguments name exactly one scope:
 Replay: a `null` cursor starts from now. A stored cursor replays from an in-memory buffer of recent
 occurrences, including retained matches after a gap or terminal removal. A fresh terminal scope must
 use a known address. `truncated: true` means events may be missing: the bridge restarted, Core
-reconnected or reported missed events, the feed went silent, a previously connected remote machine
-became unreachable, or the cursor fell behind the buffer. Resync with `herdr_list` / `herdr_get`
+reconnected or reported missed events, the feed went silent, an observed remote machine changed
+connection state or a connected machine disappeared, or the cursor fell behind the buffer. Resync with `herdr_list` / `herdr_get`
 and continue from the returned cursor. Replay is at least once; deduplicate using `eventId`. A short
 remote outage between checks may go unnoticed. A `done` status and a subsequent `finished` event
 are separate occurrences; the latter carries exit details.

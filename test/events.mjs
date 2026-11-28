@@ -535,7 +535,76 @@ try {
     resolveProbe({ machines: [{ name: "m2", state: "unreachable" }] });
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(health.batch(scope, health.parseCursor(scope, loss.cursor)).truncated, false);
+    const unavailable = health.cursor(scope);
+    health.lastProbe = 0;
+    health.probe();
+    resolveProbe({ machines: [{ name: "m2", state: "connected" }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    const recovery = health.batch(scope, health.parseCursor(scope, unavailable));
+    assert.equal(recovery.truncated, true);
+    health.lastProbe = 0;
+    health.probe();
+    resolveProbe({ machines: [] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(health.batch(scope, health.parseCursor(scope, recovery.cursor)).truncated, true);
   } finally { health.close(); }
+  const offline = new TerminalEvents("t3");
+  try {
+    offline.seed(snapshot.terminals);
+    offline.started = true;
+    offline.online = true;
+    offline.gen = 1;
+    const scope = offline.scope({ terminal: "t1" });
+    const cursor = offline.cursor(scope);
+    offline.receive("event", { seq: 11, terminal: "t1", type: "finished", data: {} });
+    offline.disconnected(new Error("offline"));
+    await offline.ready(true);
+    const retained = offline.batch(scope, offline.parseCursor(scope, cursor));
+    assert.equal(retained.truncated, true);
+    assert.equal(retained.events.length, 1);
+    offline.disconnected(new Error("still offline"));
+    assert.equal(offline.batch(scope, offline.parseCursor(scope, retained.cursor)).truncated, false);
+  } finally { offline.close(); }
+  const waiting = new TerminalEvents();
+  waiting.started = true;
+  const readyOnClose = waiting.ready().catch(() => {});
+  waiting.close();
+  await readyOnClose;
+  const cancelled = new TerminalEvents();
+  cancelled.started = true;
+  const readinessAbort = new AbortController();
+  const readyOnAbort = cancelled.ready(false, readinessAbort.signal).catch(() => {});
+  readinessAbort.abort();
+  await readyOnAbort;
+  cancelled.close();
+  // Unrelated events must not postpone a quiet subscription's heartbeat.
+  const quiet = new TerminalEvents("t3");
+  const quietHandlers = {};
+  registerEvents({ server: {
+    registerCapabilities() {},
+    setRequestHandler(method, _schema, handler) { quietHandlers[method] = handler; },
+  } }, quiet);
+  quiet.ready = async () => {};
+  quiet.seed(snapshot.terminals);
+  const quietAbort = new AbortController();
+  const quietNotes = [];
+  const quietStream = quietHandlers["events/stream"](
+    { name: args.name, arguments: { terminal: "t1" }, heartbeatMs: 5000 },
+    { mcpReq: { id: 901, envelope: meta, signal: quietAbort.signal,
+      notify: async (note) => { quietNotes.push(note); } } },
+  );
+  let seq = 100;
+  const traffic = setInterval(() => quiet.receive("event", {
+    seq: ++seq, terminal: "t9", type: "finished", data: {},
+  }), 400);
+  try {
+    await waitFor(() => quietNotes.some((note) => note.method === "notifications/events/heartbeat"), "heartbeat amid unrelated traffic", 300);
+  } finally {
+    clearInterval(traffic);
+    quietAbort.abort();
+    await quietStream;
+    quiet.close();
+  }
   console.log("synthetic Events fixture passed");
 } finally {
   await s.close();

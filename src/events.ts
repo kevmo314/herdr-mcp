@@ -40,16 +40,15 @@ const paramsSchema = z
     heartbeatMs: z.number().int().positive().optional(),
   })
   .passthrough();
+const scopeSchema = z.union([
+  z.strictObject({ terminal: z.string().min(1) }),
+  z.strictObject({ children: z.literal(true) }),
+]);
 const descriptor = {
   name: NAME,
   description: "A terminal stops working or changes lifecycle state.",
   delivery: ["poll", "push"],
-  inputSchema: {
-    type: "object",
-    properties: { terminal: { type: "string", minLength: 1 }, children: { const: true } },
-    oneOf: [{ required: ["terminal"] }, { required: ["children"] }],
-    additionalProperties: false,
-  },
+  inputSchema: z.toJSONSchema(scopeSchema),
   payloadSchema: {
     type: "object",
     properties: {
@@ -85,7 +84,7 @@ export class TerminalEvents {
   private watchdog?: NodeJS.Timeout;
   private lastProbe = 0;
   private probing = false;
-  private up = new Set<string>();
+  private coverage = new Map<string, boolean>();
   private position = 0;
   private floor = 0;
   private snapshotSeq = 0;
@@ -118,15 +117,14 @@ export class TerminalEvents {
     this.probing = true;
     void this.command.call<any>("machine.list", {}, { timeoutMs: 5000 }).then((result) => {
       if (this.stopped || !Array.isArray(result?.machines)) return;
-      const next = new Set<string>();
-      const listed = new Set<string>();
+      const next = new Map<string, boolean>();
       for (const machine of result.machines) {
         if (typeof machine.name !== "string") continue;
-        listed.add(machine.name);
-        if (machine.state === "connected") next.add(machine.name);
+        next.set(machine.name, machine.state === "connected");
       }
-      if ([...this.up].some((name) => listed.has(name) && !next.has(name))) this.gap();
-      this.up = next;
+      if ([...this.coverage].some(([name, connected]) =>
+        next.has(name) ? next.get(name) !== connected : connected)) this.gap();
+      this.coverage = next;
     }).catch(() => {}).finally(() => { this.probing = false; });
   }
   private seed(terminals: unknown) {
@@ -178,6 +176,7 @@ export class TerminalEvents {
   private disconnected(e: Error) {
     if (this.stopped) return;
     clearTimeout(this.watchdog);
+    if (this.online) this.gap();
     this.online = false;
     this.error = e.message;
     this.bus.emit("change", "offline");
@@ -276,40 +275,38 @@ export class TerminalEvents {
     if (this.ring.length > 1000) this.floor = this.ring.shift()!.position;
     this.bus.emit("change", "event");
   }
-  async ready() {
+  async ready(allowReplay = false, signal?: AbortSignal) {
     if (!this.started) {
       this.started = true;
       void this.connect();
     }
-    if (this.online) return;
+    if (this.online || (allowReplay && this.gen > 0)) return;
     await new Promise<void>((resolve) => {
       const done = () => {
         clearTimeout(timer);
         this.bus.off("change", changed);
+        signal?.removeEventListener("abort", done);
         resolve();
       };
       const changed = () => {
-        if (this.online) done();
+        if (this.online || this.stopped) done();
       };
       const timer = setTimeout(done, 5000);
       this.bus.on("change", changed);
+      signal?.addEventListener("abort", done);
+      if (this.stopped || signal?.aborted) done();
     });
     if (!this.online) throw new ProtocolError(-32603, this.error);
   }
   scope(args: unknown): Scope {
-    if (!args || typeof args !== "object" || Array.isArray(args))
-      return invalid("Supply terminal or children");
-    const a = args as Record<string, unknown>,
-      keys = Object.keys(a);
-    if (keys.length !== 1)
-      return invalid("Supply exactly one of terminal or children");
-    if (a.children === true) {
+    const parsed = scopeSchema.safeParse(args);
+    if (!parsed.success) return invalid("Supply exactly one of terminal or children");
+    const a = parsed.data;
+    if ("children" in a) {
       if (!this.caller) return invalid("children requires HC_TERMINAL_ID");
       const caller = this.caller;
       return { key: `children:${caller}`, matches: (e) => e.parent === caller };
     }
-    if (typeof a.terminal !== "string" || a.terminal.length === 0)
-      return invalid("Supply a terminal address or children");
     const address = a.terminal;
     return {
       key: `terminal:${address}`,
@@ -377,6 +374,7 @@ export class TerminalEvents {
     if (this.retry) clearTimeout(this.retry);
     clearTimeout(this.watchdog);
     this.client?.close();
+    this.bus.emit("change", "shutdown");
     this.bus.removeAllListeners();
   }
 }
@@ -415,7 +413,7 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       if (p.name !== NAME) return missing(`Unknown event: ${p.name}`);
       const scope = feed.scope(p.arguments);
       const cursor = feed.parseCursor(scope, p.cursor);
-      await feed.ready();
+      await feed.ready(cursor !== null, ctx.mcpReq.signal);
       feed.validateFresh(scope, cursor);
       const result = feed.batch(scope, cursor, p.maxEvents, p.maxAgeMs);
       return {
@@ -436,7 +434,7 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       if (p.name !== NAME) return missing(`Unknown event: ${p.name}`);
       const scope = feed.scope(p.arguments);
       const parsedCursor = feed.parseCursor(scope, p.cursor);
-      await feed.ready();
+      await feed.ready(parsedCursor !== null, ctx.mcpReq.signal);
       feed.validateFresh(scope, parsedCursor);
       let cur = p.cursor ?? feed.cursor(scope);
       const heartbeatMs = Math.max(5000, Math.min(60000, p.heartbeatMs ?? 30000));
@@ -450,10 +448,14 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       });
       const abort = () => wake?.();
       ctx.mcpReq.signal.addEventListener("abort", abort);
-      const send = (method: string, params: Record<string, unknown>) => ctx.mcpReq.notify({
-        method: `notifications/events/${method}`,
-        params: { ...params, _meta: { "io.modelcontextprotocol/subscriptionId": ctx.mcpReq.id } },
-      });
+      let lastSent = Date.now();
+      const send = async (method: string, params: Record<string, unknown>) => {
+        await ctx.mcpReq.notify({
+          method: `notifications/events/${method}`,
+          params: { ...params, _meta: { "io.modelcontextprotocol/subscriptionId": ctx.mcpReq.id } },
+        });
+        lastSent = Date.now();
+      };
       try {
         let first = true;
         let age = p.maxAgeMs;
@@ -474,9 +476,12 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
           }
           if (ctx.mcpReq.signal.aborted) break;
           if (!batch.hasMore) { cur = batch.cursor; age = undefined; }
+          if (Date.now() - lastSent >= heartbeatMs) {
+            await send("heartbeat", { cursor: cur });
+          }
           if (batch.hasMore || changed) continue;
           const timedOut = await new Promise<boolean>((resolve) => {
-            const timer = setTimeout(() => { wake = undefined; resolve(true); }, heartbeatMs);
+            const timer = setTimeout(() => { wake = undefined; resolve(true); }, Math.max(0, lastSent + heartbeatMs - Date.now()));
             wake = () => { clearTimeout(timer); wake = undefined; resolve(false); };
             if (ctx.mcpReq.signal.aborted || changed) wake();
           });
