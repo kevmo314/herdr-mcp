@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { HcClient } from "../dist/hc.js";
-const client = new HcClient({ bin: resolve("test/deadline-hc.mjs") });
+const client = new HcClient({ bin: resolve("test/deadline-hc.mjs"), helloTimeoutMs: 5000 });
 try {
   const start = Date.now();
   await assert.rejects(client.call("probe", {}, { timeoutMs: 50 }), /timed out/);

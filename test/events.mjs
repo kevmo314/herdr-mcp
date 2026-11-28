@@ -520,7 +520,7 @@ try {
 
   // A stalled command hello holds the single probe slot; remote loss is reported once.
   let resolveProbe, calls = 0;
-  const command = { call: () => { calls++; return new Promise((resolve) => { resolveProbe = resolve; }); } };
+  const command = { close() {}, call: () => { calls++; return new Promise((resolve) => { resolveProbe = resolve; }); } };
   const health = new TerminalEvents("t3", command);
   try {
     health.online = true;
@@ -578,7 +578,7 @@ try {
     assert.equal(health.batch(scope, health.parseCursor(scope, recovery.cursor)).truncated, true);
   } finally { health.close(); }
   // An already uncertain stream warns once, stays quiet, then reports recovery.
-  const degraded = new TerminalEvents("t3", { call: async () => ({ machines: [] }) });
+  const degraded = new TerminalEvents("t3", { close() {}, call: async () => ({ machines: [] }) });
   degraded.online = true;
   degraded.machines = new Map([["m2", false]]);
   degraded.seed(snapshot.terminals);
@@ -685,6 +685,36 @@ try {
     if (deadlineChild.exitCode === null && deadlineChild.signalCode === null) {
       deadlineChild.kill();
       await once(deadlineChild, "exit");
+    }
+  }
+  // Events startup timing out must not cancel a concurrent ordinary tool hello.
+  const slowServer = server({
+    HERDR_MCP_HC: resolve("test/deadline-hc.mjs"),
+    FIXTURE_MARKER: join(home, "slow-server-marker"),
+    FIXTURE_SLOW_HELLO: "1",
+  });
+  try {
+    const eventRequest = slowServer.send("events/poll", args);
+    const toolRequest = slowServer.send("tools/call", { name: "herdr_list", arguments: {} });
+    const [eventResult, toolResult] = await Promise.all([eventRequest, toolRequest]);
+    assert.ok(eventResult.error);
+    assert.equal(toolResult.result.isError, undefined);
+  } finally { await slowServer.close(); }
+  for (const scenario of ["coverage", "hello"]) {
+    const child = spawn(process.execPath, [resolve("test/r5-fixes.mjs"), scenario], {
+      env: { ...env, FIXTURE_MARKER: join(home, `r5-${scenario}`), FIXTURE_SLOW_HELLO: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let errors = "";
+    child.stderr.on("data", (data) => { errors += data; });
+    try {
+      const [code] = await once(child, "exit");
+      assert.equal(code, 0, errors);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+        await once(child, "exit");
+      }
     }
   }
   console.log("synthetic Events fixture passed");

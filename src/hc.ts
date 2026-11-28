@@ -41,6 +41,8 @@ export interface HcClientOptions {
   session?: string;
   /** The protocol generation we speak. */
   generation?: number;
+  /** Optional connection-attempt deadline for clients owned by Events. */
+  helloTimeoutMs?: number;
   onNotification?: (method: string, params: unknown) => void;
   onClose?: (error: Error) => void;
 }
@@ -126,9 +128,6 @@ export class HcClient {
 
     let timer: NodeJS.Timeout | undefined;
     try {
-      const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("hello: timed out")), 5000);
-      });
       const handshake = (async () => {
         await spawned;
         if (this.child !== child) throw new Error("connection closed");
@@ -136,7 +135,12 @@ export class HcClient {
           generation: this.opts.generation ?? 1,
         })) as HelloResult;
       })();
-      const hello = await Promise.race([handshake, deadline]);
+      const hello = this.opts.helloTimeoutMs === undefined ? await handshake : await Promise.race([
+        handshake,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("hello: timed out")), this.opts.helloTimeoutMs);
+        }),
+      ]);
       if (this.child !== child) throw new Error("connection closed");
       this.hello = hello;
       return hello;

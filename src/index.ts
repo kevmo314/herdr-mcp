@@ -532,7 +532,7 @@ if (eventsEnabled) registerEvents(server, events);
 return server;
 }
 
-const events = new TerminalEvents(caller, hc);
+const events = new TerminalEvents(caller, new HcClient({ helloTimeoutMs: 5000 }));
 function main() {
   const handle = serveStdio(createServer);
   let stopping = false;

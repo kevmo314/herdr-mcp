@@ -83,7 +83,7 @@ export class TerminalEvents {
   private gen = 0;
   private watchdog?: NodeJS.Timeout;
   private lastProbe = 0;
-  private probing = false;
+  private probing: Promise<void> | null = null;
   private machines: Map<string, boolean> | null = null;
   private position = 0;
   private floor = 0;
@@ -111,11 +111,11 @@ export class TerminalEvents {
       this.disconnected(new Error("Core event feed timed out"));
     }, 3 * this.heartbeatMs());
   }
-  private probe() {
-    if (!this.command || this.probing || Date.now() - this.lastProbe < this.heartbeatMs()) return;
+  private probe(force = false): Promise<void> {
+    if (this.probing) return this.probing;
+    if (!this.command || (!force && Date.now() - this.lastProbe < this.heartbeatMs())) return Promise.resolve();
     this.lastProbe = Date.now();
-    this.probing = true;
-    void this.command.call<any>("machine.list", {}, { timeoutMs: 5000 }).then((result) => {
+    this.probing = this.command.call<any>("machine.list", {}, { timeoutMs: 5000 }).then((result) => {
       if (this.stopped) return;
       if (!Array.isArray(result?.machines) || result.machines.some((m: any) =>
         !m || typeof m.name !== "string" || typeof m.state !== "string")) throw new Error("Invalid machine list");
@@ -132,7 +132,12 @@ export class TerminalEvents {
       this.machines = null;
       if (!before) this.gap();
       else this.bus.emit("change", "coverage");
-    }).finally(() => { this.probing = false; });
+    }).finally(() => { this.probing = null; });
+    return this.probing;
+  }
+  async pollCoverage(scope: Scope, cursor: [string, string, number, number] | null) {
+    if (cursor && this.online && (scope.key.startsWith("children:") || scope.key.slice(9).includes("/")))
+      await this.probe(true);
   }
   uncertain() {
     return !this.online || (!!this.command && (this.machines === null || [...this.machines.values()].some((connected) => !connected)));
@@ -150,6 +155,7 @@ export class TerminalEvents {
     let pending = true;
     const queue: [string, unknown][] = [];
     const client = new HcClient({
+      helloTimeoutMs: 5000,
       onNotification: (m, p) => {
         if (this.client !== client) return;
         this.arm(client);
@@ -388,6 +394,7 @@ export class TerminalEvents {
     if (this.retry) clearTimeout(this.retry);
     clearTimeout(this.watchdog);
     this.client?.close();
+    this.command?.close();
     this.bus.emit("change", "shutdown");
     this.bus.removeAllListeners();
   }
@@ -429,6 +436,7 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       const cursor = feed.parseCursor(scope, p.cursor);
       await feed.ready(cursor !== null, ctx.mcpReq.signal);
       feed.validateFresh(scope, cursor);
+      await feed.pollCoverage(scope, cursor);
       const result = feed.batch(scope, cursor, p.maxEvents, p.maxAgeMs);
       return {
         resultType: "complete",

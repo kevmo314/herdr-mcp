@@ -130,8 +130,11 @@ use a known address. `truncated: true` means events may be missing: the bridge r
 reconnected or reported missed events, a source is unobserved or disconnected, a connected machine
 disappeared, or the cursor fell behind the buffer. Cursor polls remain truncated while coverage is
 uncertain and report a gap once more after recovery. Resync with `herdr_list` / `herdr_get` and
-continue from the returned cursor. Replay is at least once; deduplicate using `eventId`. A remote
-outage shorter than the check period may go unnoticed if Core does not report missed events. A `done` status and a subsequent `finished` event
+continue from the returned cursor. Replay is at least once; deduplicate using `eventId`. A
+cursor poll for children or a machine-qualified terminal checks machine state before returning. Push
+observes Core missed/reconnect signals and sampled machine state; a short outage may go unnoticed if
+Core does not report it. A completed status check cannot guarantee future coverage at every instant.
+A `done` status and a subsequent `finished` event
 are separate occurrences; the latter carries exit details.
 
 Bootstrap polling or wait for the stream's `active` notification before launching helpers; the
