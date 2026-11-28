@@ -76,11 +76,12 @@ export class HcClient {
   /** Connect (or reuse the live connection) and return the handshake. */
   connect(): Promise<HelloResult> {
     if (this.ready) return this.ready;
-    this.ready = this.start().catch((e) => {
-      this.ready = null;
+    const ready = this.start().catch((e) => {
+      if (this.ready === ready) this.ready = null;
       throw e;
     });
-    return this.ready;
+    this.ready = ready;
+    return ready;
   }
 
   private async start(): Promise<HelloResult> {
@@ -101,8 +102,9 @@ export class HcClient {
     });
 
     const rl = createInterface({ input: child.stdout });
-    rl.on("line", (line) => this.onLine(line));
+    rl.on("line", (line) => { if (this.child === child) this.onLine(line); });
     createInterface({ input: child.stderr }).on("line", (line) => {
+      if (this.child !== child) return;
       this.stderrTail.push(line);
       if (this.stderrTail.length > 20) this.stderrTail.shift();
     });
@@ -122,9 +124,30 @@ export class HcClient {
       this.opts.onClose?.(new Error(why));
     });
 
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await spawned;
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("hello: timed out")), 5000);
+      });
+      const handshake = (async () => {
+        await spawned;
+        if (this.child !== child) throw new Error("connection closed");
+        return (await this.rawCall(child, "hello", {
+          generation: this.opts.generation ?? 1,
+        })) as HelloResult;
+      })();
+      const hello = await Promise.race([handshake, deadline]);
+      if (this.child !== child) throw new Error("connection closed");
+      this.hello = hello;
+      return hello;
     } catch (e) {
+      if (this.child === child) {
+        this.child = null;
+        this.hello = null;
+        for (const p of this.pending.values()) p.reject(new Error(`${p.method}: connection closed`));
+        this.pending.clear();
+        child.kill();
+      }
       const err = e as NodeJS.ErrnoException;
       if (err.code === "ENOENT") {
         throw new Error(
@@ -132,14 +155,10 @@ export class HcClient {
             `Install Herdr (https://herdr.dev) or set HERDR_MCP_HC to the hc binary.`,
         );
       }
-      throw err;
+      throw e;
+    } finally {
+      clearTimeout(timer);
     }
-
-    const hello = (await this.rawCall(child, "hello", {
-      generation: this.opts.generation ?? 1,
-    })) as HelloResult;
-    this.hello = hello;
-    return hello;
   }
 
   private onLine(line: string) {
@@ -176,12 +195,19 @@ export class HcClient {
 
   /** Call a herdr-core method. Null and undefined params are dropped. */
   async call<T = unknown>(method: string, params: Record<string, unknown> = {}, options: { timeoutMs?: number } = {}): Promise<T> {
-    await this.connect();
+    const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await (deadline === undefined ? this.connect() : Promise.race([
+        this.connect(),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${method}: timed out`)), Math.max(0, deadline - Date.now())); }),
+      ]));
+    } finally { clearTimeout(timer); }
     const child = this.child;
     if (!child) throw new Error(`${method}: not connected to herdr-core`);
     const clean: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) clean[k] = v;
-    return (await this.rawCall(child, method, clean, options.timeoutMs)) as T;
+    return (await this.rawCall(child, method, clean, deadline === undefined ? undefined : Math.max(0, deadline - Date.now()))) as T;
   }
 
   close() {

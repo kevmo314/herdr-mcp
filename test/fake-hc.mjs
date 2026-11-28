@@ -36,7 +36,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     subscribed = true;
     writeFileSync(process.env.FAKE_CORE_PIDS + ".feed", String(process.pid));
     write({ jsonrpc: "2.0", id: req.id, result: script.snapshot });
-  } else if (req.method === "terminal.list")
+  } else if (req.method === "machine.list")
+    write({ jsonrpc: "2.0", id: req.id, result: { machines: [] } });
+  else if (req.method === "terminal.list")
     write({
       jsonrpc: "2.0",
       id: req.id,

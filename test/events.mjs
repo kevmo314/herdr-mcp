@@ -14,8 +14,11 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { TerminalEvents, registerEvents } from "../dist/events.js";
+import { HcClient } from "../dist/hc.js";
 
 const home = mkdtempSync(join(tmpdir(), "herdr-events-"));
+const previousHc = process.env.HERDR_MCP_HC;
+process.env.HERDR_MCP_HC = join(home, "nonexistent-hc");
 const pids = join(home, "pids"),
   script = join(home, "fixture.json");
 const snapshot = {
@@ -60,13 +63,13 @@ writeFileSync(
           reason: "exited",
           finished_ms: Date.now() - 60000,
         }),
-        event(13.1, "t1", "removed", {}),
-        event(14, "m2/t1", "status", {
+        event(14, "t1", "removed", {}),
+        event(15, "m2/t1", "status", {
           status: { state: "blocked", kind: "question" },
         }),
-        event(15, "m2/t1", "status", { status: { state: "blocked", kind: "permission" } }),
-        event(16, "m2/t1", "lost", { signal: 9, reason: "signaled" }),
-        event(17, "m2/t1", "status", { status: null }),
+        event(16, "m2/t1", "status", { status: { state: "blocked", kind: "permission" } }),
+        event(17, "m2/t1", "lost", { signal: 9, reason: "signaled" }),
+        event(18, "m2/t1", "status", { status: null }),
       ],
       [
         {
@@ -170,6 +173,9 @@ async function waitFor(predicate, label, attempts = 100) {
 }
 const s = server();
 try {
+  const guarded = new HcClient();
+  try { await assert.rejects(guarded.connect(), /could not start/); }
+  finally { guarded.close(); }
   const discover = await s.send("server/discover");
   assert.deepEqual(
     discover.result.capabilities.extensions["io.modelcontextprotocol/events"],
@@ -464,6 +470,7 @@ try {
     setRequestHandler(method, _schema, handler) { handlers[method] = handler; },
   } }, isolated);
   isolated.ready = async () => {};
+  isolated.online = true;
   isolated.seed(snapshot.terminals);
   let release;
   const sent = [];
@@ -491,6 +498,7 @@ try {
   // Retained matches survive unrelated eviction, gaps, and terminal removal.
   const replay = new TerminalEvents("t3");
   try {
+    replay.online = true;
     replay.seed(snapshot.terminals);
     const selected = replay.scope({ terminal: "t1" });
     const start = replay.cursor(selected);
@@ -515,12 +523,33 @@ try {
   const command = { call: () => { calls++; return new Promise((resolve) => { resolveProbe = resolve; }); } };
   const health = new TerminalEvents("t3", command);
   try {
+    health.online = true;
     health.seed(snapshot.terminals);
     const scope = health.scope({ children: true });
+    const bootstrap = health.cursor(scope);
     health.probe();
     health.lastProbe = 0;
     health.probe();
     assert.equal(calls, 1);
+    resolveProbe({ machines: [{ name: "m2", state: "unreachable" }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(health.batch(scope, health.parseCursor(scope, bootstrap)).truncated, true);
+    const down = health.cursor(scope);
+    health.lastProbe = 0;
+    health.probe();
+    resolveProbe({ machines: [{ name: "m2", state: "connected" }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(health.batch(scope, health.parseCursor(scope, down)).truncated, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    const fresh = health.cursor(scope);
+    assert.equal(health.batch(scope, health.parseCursor(scope, fresh)).truncated, false);
+    health.lastProbe = 0;
+    health.probe();
+    resolveProbe({ machines: null });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(health.batch(scope, health.parseCursor(scope, fresh)).truncated, true);
+    health.lastProbe = 0;
+    health.probe();
     resolveProbe({ machines: [{ name: "m2", state: "connected" }] });
     await new Promise((resolve) => setImmediate(resolve));
     const cursor = health.cursor(scope);
@@ -534,7 +563,7 @@ try {
     health.probe();
     resolveProbe({ machines: [{ name: "m2", state: "unreachable" }] });
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(health.batch(scope, health.parseCursor(scope, loss.cursor)).truncated, false);
+    assert.equal(health.batch(scope, health.parseCursor(scope, loss.cursor)).truncated, true);
     const unavailable = health.cursor(scope);
     health.lastProbe = 0;
     health.probe();
@@ -548,6 +577,42 @@ try {
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(health.batch(scope, health.parseCursor(scope, recovery.cursor)).truncated, true);
   } finally { health.close(); }
+  // An already uncertain stream warns once, stays quiet, then reports recovery.
+  const degraded = new TerminalEvents("t3", { call: async () => ({ machines: [] }) });
+  degraded.online = true;
+  degraded.machines = new Map([["m2", false]]);
+  degraded.seed(snapshot.terminals);
+  degraded.ready = async () => {};
+  const degradedHandlers = {};
+  registerEvents({ server: {
+    registerCapabilities() {},
+    setRequestHandler(method, _schema, handler) { degradedHandlers[method] = handler; },
+  } }, degraded);
+  const degradedAbort = new AbortController();
+  const degradedNotes = [];
+  const degradedStream = degradedHandlers["events/stream"](
+    { name: args.name, arguments: { terminal: "t1" }, cursor: degraded.cursor(degraded.scope({ terminal: "t1" })) },
+    { mcpReq: { id: 902, envelope: meta, signal: degradedAbort.signal,
+      notify: async (note) => { degradedNotes.push(note); } } },
+  );
+  try {
+    await waitFor(() => degradedNotes.length >= 2, "uncertain stream warning");
+    assert.equal(degradedNotes[0].method, "notifications/events/active");
+    assert.equal(degradedNotes[0].params.truncated, true);
+    assert.equal(degradedNotes[1].method, "notifications/events/error");
+    degraded.bus.emit("change", "coverage");
+    await pause(100);
+    assert.equal(degradedNotes.length, 2);
+    degraded.machines = new Map([["m2", true]]);
+    degraded.gap();
+    await waitFor(() => degradedNotes.length === 3, "stream recovery");
+    assert.equal(degradedNotes[2].method, "notifications/events/active");
+    assert.equal(degradedNotes[2].params.truncated, true);
+  } finally {
+    degradedAbort.abort();
+    await degradedStream;
+    degraded.close();
+  }
   const offline = new TerminalEvents("t3");
   try {
     offline.seed(snapshot.terminals);
@@ -563,7 +628,7 @@ try {
     assert.equal(retained.truncated, true);
     assert.equal(retained.events.length, 1);
     offline.disconnected(new Error("still offline"));
-    assert.equal(offline.batch(scope, offline.parseCursor(scope, retained.cursor)).truncated, false);
+    assert.equal(offline.batch(scope, offline.parseCursor(scope, retained.cursor)).truncated, true);
   } finally { offline.close(); }
   const waiting = new TerminalEvents();
   waiting.started = true;
@@ -585,6 +650,7 @@ try {
     setRequestHandler(method, _schema, handler) { quietHandlers[method] = handler; },
   } }, quiet);
   quiet.ready = async () => {};
+  quiet.online = true;
   quiet.seed(snapshot.terminals);
   const quietAbort = new AbortController();
   const quietNotes = [];
@@ -605,20 +671,41 @@ try {
     await quietStream;
     quiet.close();
   }
+  // Run direct HcClient deadline checks in a child with fixture-only configuration.
+  const deadlineChild = spawn(process.execPath, [resolve("test/hc-deadlines.mjs")], {
+    env: { ...env, FIXTURE_MARKER: join(home, "deadline-marker") },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let deadlineErrors = "";
+  deadlineChild.stderr.on("data", (data) => { deadlineErrors += data; });
+  try {
+    const [code] = await once(deadlineChild, "exit");
+    assert.equal(code, 0, deadlineErrors);
+  } finally {
+    if (deadlineChild.exitCode === null && deadlineChild.signalCode === null) {
+      deadlineChild.kill();
+      await once(deadlineChild, "exit");
+    }
+  }
   console.log("synthetic Events fixture passed");
 } finally {
-  await s.close();
-  if (existsSync(pids))
-    for (const pid of readFileSync(pids, "utf8")
-      .trim()
-      .split("\n")
-      .map(Number)) {
-      try {
-        process.kill(pid, 0);
-        throw Error(`fixture child ${pid} survived EOF`);
-      } catch (e) {
-        if (e.code !== "ESRCH") throw e;
+  try {
+    await s.close();
+    if (existsSync(pids))
+      for (const pid of readFileSync(pids, "utf8")
+        .trim()
+        .split("\n")
+        .map(Number)) {
+        try {
+          process.kill(pid, 0);
+          throw Error(`fixture child ${pid} survived EOF`);
+        } catch (e) {
+          if (e.code !== "ESRCH") throw e;
+        }
       }
-    }
-  rmSync(home, { recursive: true, force: true });
+  } finally {
+    if (previousHc === undefined) delete process.env.HERDR_MCP_HC;
+    else process.env.HERDR_MCP_HC = previousHc;
+    rmSync(home, { recursive: true, force: true });
+  }
 }

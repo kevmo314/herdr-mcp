@@ -84,7 +84,7 @@ export class TerminalEvents {
   private watchdog?: NodeJS.Timeout;
   private lastProbe = 0;
   private probing = false;
-  private coverage = new Map<string, boolean>();
+  private machines: Map<string, boolean> | null = null;
   private position = 0;
   private floor = 0;
   private snapshotSeq = 0;
@@ -116,17 +116,28 @@ export class TerminalEvents {
     this.lastProbe = Date.now();
     this.probing = true;
     void this.command.call<any>("machine.list", {}, { timeoutMs: 5000 }).then((result) => {
-      if (this.stopped || !Array.isArray(result?.machines)) return;
-      const next = new Map<string, boolean>();
-      for (const machine of result.machines) {
-        if (typeof machine.name !== "string") continue;
-        next.set(machine.name, machine.state === "connected");
-      }
-      if ([...this.coverage].some(([name, connected]) =>
-        next.has(name) ? next.get(name) !== connected : connected)) this.gap();
-      this.coverage = next;
-    }).catch(() => {}).finally(() => { this.probing = false; });
+      if (this.stopped) return;
+      if (!Array.isArray(result?.machines) || result.machines.some((m: any) =>
+        !m || typeof m.name !== "string" || typeof m.state !== "string")) throw new Error("Invalid machine list");
+      const before = this.uncertain();
+      const next = new Map<string, boolean>(result.machines.map((m: any) => [m.name, m.state === "connected"]));
+      const lost = this.machines && [...this.machines].some(([name, connected]) => connected && next.get(name) !== true);
+      this.machines = next;
+      const after = this.uncertain();
+      if (lost || (before && !after)) this.gap();
+      else if (before !== after) this.bus.emit("change", "coverage");
+    }).catch(() => {
+      if (this.stopped) return;
+      const before = this.uncertain();
+      this.machines = null;
+      if (!before) this.gap();
+      else this.bus.emit("change", "coverage");
+    }).finally(() => { this.probing = false; });
   }
+  uncertain() {
+    return !this.online || (!!this.command && (this.machines === null || [...this.machines.values()].some((connected) => !connected)));
+  }
+
   private seed(terminals: unknown) {
     this.records.clear();
     if (!Array.isArray(terminals)) return;
@@ -153,6 +164,7 @@ export class TerminalEvents {
       const snapshot = await client.call<{ seq: number; terminals: unknown }>(
         "events.subscribe",
         {},
+        { timeoutMs: 5000 },
       );
       if (this.stopped || this.client !== client) return;
       if (!snapshot || typeof snapshot.seq !== "number" || !Array.isArray(snapshot.terminals)) throw new Error("Invalid Core snapshot");
@@ -280,7 +292,7 @@ export class TerminalEvents {
       this.started = true;
       void this.connect();
     }
-    if (this.online || (allowReplay && this.gen > 0)) return;
+    if (this.online || allowReplay) return;
     await new Promise<void>((resolve) => {
       const done = () => {
         clearTimeout(timer);
@@ -353,11 +365,13 @@ export class TerminalEvents {
     const filtered = maxAgeMs === undefined ? candidates : candidates.filter((e) => Date.parse(e.timestamp) >= Date.now() - maxAgeMs);
     const events = filtered.slice(0, maxEvents);
     const hasMore = filtered.length > events.length;
+    const stale = !!parsed && (parsed[1] !== this.epoch || pos > this.position || parsed[2] < this.gen || pos < this.floor || filtered.length < candidates.length);
     return {
       events,
+      stale,
       from: this.cursor(scope, from),
       cursor: this.cursor(scope, hasMore ? events[events.length - 1].position : this.position),
-      truncated: !!parsed && (parsed[1] !== this.epoch || pos > this.position || parsed[2] < this.gen || pos < this.floor || filtered.length < candidates.length),
+      truncated: !!parsed && (stale || this.uncertain()),
       hasMore,
     };
   }
@@ -438,12 +452,10 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       feed.validateFresh(scope, parsedCursor);
       let cur = p.cursor ?? feed.cursor(scope);
       const heartbeatMs = Math.max(5000, Math.min(60000, p.heartbeatMs ?? 30000));
-      let changed = false, offline = false, reportedOffline = false;
+      let changed = false, warned = false;
       let wake: (() => void) | undefined;
-      const unlisten = feed.listen((change) => {
+      const unlisten = feed.listen(() => {
         changed = true;
-        if (change === "offline") offline = true;
-        if (change === "online") { offline = false; reportedOffline = false; }
         wake?.();
       });
       const abort = () => wake?.();
@@ -461,13 +473,13 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
         let age = p.maxAgeMs;
         while (!ctx.mcpReq.signal.aborted) {
           changed = false;
-          if (offline && !reportedOffline) {
-            await send("error", { error: { code: -32603, message: "Core connection lost" } });
-            reportedOffline = true;
-          }
-          const batch = feed.batch(scope, feed.parseCursor(scope, cur), 500, age);
-          if (first || batch.truncated) await send("active", { cursor: batch.from, truncated: batch.truncated, heartbeatMs });
+          const batch = feed.batch(scope, first && parsedCursor === null ? null : feed.parseCursor(scope, cur), 500, age);
+          if (first || batch.stale) await send("active", { cursor: batch.from, truncated: batch.truncated, heartbeatMs });
           first = false;
+          if (feed.uncertain() && !warned) {
+            await send("error", { error: { code: -32603, message: "Core event coverage uncertain" } });
+            warned = true;
+          } else if (!feed.uncertain()) warned = false;
           for (const event of batch.events) {
             if (ctx.mcpReq.signal.aborted) break;
             const next = feed.cursor(scope, event.position, feed.parseCursor(scope, batch.from)![2]);
