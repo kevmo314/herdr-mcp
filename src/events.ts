@@ -23,8 +23,10 @@ type Occurrence = {
   position: number;
   parent: string | null;
 };
-// `remote`: the scope can involve another machine, so machine health bears on its coverage.
-type Scope = { key: string; remote: boolean; matches: (event: Occurrence) => boolean };
+// `remote`: the scope can involve another machine, so machine health bears on its coverage;
+// `machine` narrows that to one machine, null for every machine.
+type Scope = { key: string; remote: boolean; machine: string | null; matches: (event: Occurrence) => boolean };
+const machineOf = (address: string) => (address.includes("/") ? address.split("/")[0] : null);
 // Core's default heartbeat; plain subscriptions do not negotiate it.
 const CORE_HEARTBEAT_MS = 15000;
 const invalid = (message: string): never => {
@@ -89,6 +91,7 @@ export class TerminalEvents {
   private lastProbe = 0;
   private probing: Promise<void> | null = null;
   private machines: Map<string, boolean> | null = null;
+  private marks = new Map<string, number>();
   private position = 0;
   private floor = 0;
   private snapshotSeq = 0;
@@ -124,19 +127,19 @@ export class TerminalEvents {
       if (this.stopped) return;
       if (!Array.isArray(result?.machines) || result.machines.some((m: any) =>
         !m || typeof m.name !== "string" || typeof m.state !== "string")) throw new Error("Invalid machine list");
-      const before = this.uncertain(true);
       const next = new Map<string, boolean>(result.machines.map((m: any) => [m.name, m.state === "connected"]));
-      const lost = this.machines && [...this.machines].some(([name, connected]) => connected && next.get(name) !== true);
+      const prev = this.machines;
       this.machines = next;
-      const after = this.uncertain(true);
-      if (lost || (before && !after)) this.gap(false);
-      else if (before !== after) this.bus.emit("change", "coverage");
+      const changed = [...new Set([...next.keys(), ...(prev?.keys() ?? [])])].filter((name) => prev?.get(name) !== next.get(name));
+      for (const name of this.marks.keys()) if (!next.has(name)) this.marks.delete(name);
+      if (changed.length) {
+        this.gap(false);
+        for (const name of changed) if (next.has(name)) this.marks.set(name, this.gen);
+      } else this.bus.emit("change", "coverage");
     }).catch(() => {
       if (this.stopped) return;
-      const before = this.uncertain(true);
       this.machines = null;
-      if (!before) this.gap(false);
-      else this.bus.emit("change", "coverage");
+      this.bus.emit("change", "coverage");
     }).finally(() => { this.probing = null; });
     return this.probing;
   }
@@ -144,8 +147,16 @@ export class TerminalEvents {
     if (cursor && this.online && scope.remote)
       await this.probe(true);
   }
-  uncertain(remote: boolean) {
-    return !this.online || (remote && !!this.command && (this.machines === null || [...this.machines.values()].some((connected) => !connected)));
+  uncertain(scope: Scope) {
+    if (!this.online) return true;
+    if (!scope.remote || !this.command) return false;
+    const m = this.machines;
+    return m === null || (scope.machine === null ? [...m.values()].includes(false) : m.get(scope.machine) !== true);
+  }
+  // The newest gap a cursor for this scope must have seen: feed-wide ones, plus its own machine's health.
+  private watermark(scope: Scope) {
+    if (!scope.remote) return this.feedGap;
+    return scope.machine === null ? this.gen : Math.max(this.feedGap, this.marks.get(scope.machine) ?? 0);
   }
 
   private seed(terminals: unknown) {
@@ -272,7 +283,7 @@ export class TerminalEvents {
     const parent = record.parent ?? null;
     const payload: Record<string, unknown> = {
       terminal: address,
-      machine: address.includes("/") ? address.split("/")[0] : null,
+      machine: machineOf(address),
       parent,
       change: type,
       status,
@@ -328,11 +339,11 @@ export class TerminalEvents {
     if ("children" in a) {
       if (!this.caller) return invalid("children requires HC_TERMINAL_ID");
       const caller = this.caller;
-      return { key: `children:${caller}`, remote: true, matches: (e) => e.parent === caller };
+      return { key: `children:${caller}`, remote: true, machine: null, matches: (e) => e.parent === caller };
     }
-    const address = a.terminal;
+    const address = a.terminal, machine = machineOf(address);
     return {
-      key: `terminal:${address}`, remote: address.includes("/"),
+      key: `terminal:${address}`, remote: machine !== null, machine,
       matches: (e) => e.data.terminal === address,
     };
   }
@@ -376,19 +387,15 @@ export class TerminalEvents {
     const filtered = maxAgeMs === undefined ? candidates : candidates.filter((e) => Date.parse(e.timestamp) >= Date.now() - maxAgeMs);
     const events = filtered.slice(0, maxEvents);
     const hasMore = filtered.length > events.length;
-    const stale = !!parsed && (parsed[1] !== this.epoch || pos > this.position || parsed[2] < (scope.remote ? this.gen : this.feedGap) || pos < this.floor || filtered.length < candidates.length);
+    const stale = !!parsed && (parsed[1] !== this.epoch || pos > this.position || parsed[2] < this.watermark(scope) || pos < this.floor || filtered.length < candidates.length);
     return {
       events,
       stale,
       from: this.cursor(scope, from),
       cursor: this.cursor(scope, hasMore ? events[events.length - 1].position : this.position),
-      truncated: !!parsed && (stale || this.uncertain(scope.remote)),
+      truncated: !!parsed && (stale || this.uncertain(scope)),
       hasMore,
     };
-  }
-  validateFresh(scope: Scope, parsed: [string, string, number, number] | null) {
-    if (parsed === null && scope.key.startsWith("terminal:") && !this.records.has(scope.key.slice(9)))
-      invalid("Unknown terminal; use the address from herdr_run/herdr_list");
   }
   listen(fn: (change: string) => void) {
     this.bus.on("change", fn);
@@ -440,7 +447,6 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       const scope = feed.scope(p.arguments);
       const cursor = feed.parseCursor(scope, p.cursor);
       await feed.ready(cursor !== null, ctx.mcpReq.signal);
-      feed.validateFresh(scope, cursor);
       await feed.pollCoverage(scope, cursor);
       const result = feed.batch(scope, cursor, p.maxEvents, p.maxAgeMs);
       return {
@@ -462,7 +468,6 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       const scope = feed.scope(p.arguments);
       const parsedCursor = feed.parseCursor(scope, p.cursor);
       await feed.ready(parsedCursor !== null, ctx.mcpReq.signal);
-      feed.validateFresh(scope, parsedCursor);
       let cur = p.cursor ?? feed.cursor(scope);
       const heartbeatMs = Math.max(5000, Math.min(60000, p.heartbeatMs ?? 30000));
       let changed = false, warned = false;
@@ -489,10 +494,11 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
           const batch = feed.batch(scope, first && parsedCursor === null ? null : feed.parseCursor(scope, cur), 500, age);
           if (first || batch.stale) await send("active", { cursor: batch.from, truncated: batch.truncated, heartbeatMs });
           first = false;
-          if (feed.uncertain(scope.remote) && !warned) {
+          const uncertain = feed.uncertain(scope);
+          if (uncertain && !warned) {
             await send("error", { error: { code: -32603, message: "Core event coverage uncertain" } });
             warned = true;
-          } else if (!feed.uncertain(scope.remote)) warned = false;
+          } else if (!uncertain) warned = false;
           for (const event of batch.events) {
             if (ctx.mcpReq.signal.aborted) break;
             const next = feed.cursor(scope, event.position, feed.parseCursor(scope, batch.from)![2]);

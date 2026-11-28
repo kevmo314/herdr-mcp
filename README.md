@@ -122,18 +122,17 @@ Read details with `herdr_get` or `herdr_read`.
 
 Arguments name exactly one scope:
 
-- `{"terminal": "<id>"}`: one terminal by its Core address (`t3` or `m2/t1`), as returned by `herdr_list`.
+- `{"terminal": "<id>"}`: one terminal by its Core address (`t3` or `m2/t1`), as returned by `herdr_run` or `herdr_list`; it is not checked against Core, so a terminal just started can be polled at once.
 - `{"children": true}`: the caller's (`HC_TERMINAL_ID`) direct children, on any machine.
 
 Replay: a `null` cursor starts from now. A stored cursor replays from an in-memory buffer of recent
-occurrences, including retained matches after a gap or terminal removal. A fresh terminal scope must
-use a known address. `truncated: true` means events may be missing: the bridge restarted, Core
+occurrences, including retained matches after a gap or terminal removal. `truncated: true` means events may be missing: the bridge restarted, Core
 reconnected or reported missed events, Core or a machine is unobserved or disconnected, a connected
 machine disappeared, or the cursor fell behind the buffer. Cursor polls stay truncated while coverage is uncertain and report a gap once
 more after recovery. Resync with `herdr_list` / `herdr_get` and continue from the returned cursor.
-Replay can repeat events; deduplicate using `eventId`. Machine state affects only `children` and
-machine-qualified scopes such as `m2/t1`; a local terminal is truncated only by a gap in Core's own
-feed. Machine state is sampled, so a short remote outage may go unnoticed if Core does not report it.
+Replay can repeat events; deduplicate using `eventId`. Machine state affects only `children`
+(any machine) and the machine-qualified scope's own machine, so `m2/t1` ignores `m3`; a local terminal is truncated only by a gap in Core's own
+feed, and a failed machine check is uncertainty for every machine-qualified scope. Machine state is sampled, so a short remote outage may go unnoticed if Core does not report it.
 A `done` status and a later `finished` event are separate occurrences; the latter carries exit details.
 
 Bootstrap polling or wait for the stream's `active` notification before launching helpers; the

@@ -29,7 +29,67 @@ async function stream(handlers, ctx, args, cursor) {
   return sent;
 }
 
-if (scenario === "heartbeat") {
+if (scenario === "fresh") {
+  // A terminal returned by herdr_run is valid before the feed has read its `created` event.
+  const { feed, handlers, ctx } = harness(async () => ({ machines: [] }));
+  try {
+    const fresh = { name: "terminal.status", arguments: { terminal: "t7" } };
+    const first = await handlers["events/poll"](fresh, ctx);
+    assert.equal(first.events.length, 0);
+    const sent = await stream(handlers, ctx, fresh.arguments, null);
+    assert.equal(sent[0].method, "notifications/events/active", "stream accepts an address the feed has not seen");
+    feed.receive("event", { seq: 1, terminal: "t7", type: "finished", data: { reason: "exited" } });
+    feed.receive("event", { seq: 2, terminal: "t7", type: "removed", data: {} });
+    const replay = await handlers["events/poll"]({ ...fresh, cursor: first.cursor }, ctx);
+    assert.deepEqual(replay.events.map((e) => e.data.change), ["finished"], "a null-cursor start replays after removal");
+    assert.equal((await handlers["events/poll"]({ ...fresh, arguments: { terminal: "never/existed" } }, ctx)).events.length, 0);
+  } finally { feed.close(); }
+} else if (scenario === "machine") {
+  // m3's health must not truncate m2/t1; children and feed-wide gaps still do.
+  let m3 = "connected", inventory = ["m2", "m3"], fail = false;
+  const { feed, handlers, ctx } = harness(async () => {
+    if (fail) throw new Error("probe failed");
+    return { machines: inventory.map((name) => ({ name, state: name === "m3" ? m3 : "connected" })) };
+  });
+  const name = "terminal.status";
+  const m2 = { name, arguments: { terminal: "m2/t1" } }, kids = { name, arguments: { children: true } };
+  const poll = (req, cursor) => handlers["events/poll"]({ ...req, cursor }, ctx);
+  const cursorOf = (req) => feed.cursor(feed.scope(req.arguments));
+  try {
+    feed.probe();
+    await tick();
+    let c2 = (await poll(m2, cursorOf(m2))).cursor, ck = (await poll(kids, cursorOf(kids))).cursor;
+    m3 = "unreachable";
+    const down = await poll(m2, c2);
+    assert.equal(down.truncated, false, "m2/t1 stays healthy while m3 is down");
+    c2 = down.cursor;
+    const sent = await stream(handlers, ctx, m2.arguments, c2);
+    assert.deepEqual(sent.map((n) => n.method), ["notifications/events/active"], "no coverage warning for m2/t1");
+    assert.equal(sent[0].params.truncated, false);
+    assert.equal((await poll(kids, ck)).truncated, true, "children stay conservative");
+    m3 = "connected";
+    assert.equal((await poll(m2, c2)).truncated, false, "m3 recovery does not reach m2/t1");
+    const m3Scope = { name, arguments: { terminal: "m3/t1" } };
+    const c3 = cursorOf(m3Scope);
+    inventory = ["m2"];
+    assert.equal((await poll(m3Scope, c3)).truncated, true, "an absent machine truncates its own scope");
+    assert.equal((await poll(m2, c2)).truncated, false);
+    assert.ok(!feed.marks.has("m3"), "bookkeeping follows the current inventory");
+    for (let i = 0; i < 20; i++) { inventory = ["m2", `x${i}`]; await feed.probe(true); }
+    assert.ok(feed.marks.size <= 2, `marks bounded by inventory, got ${feed.marks.size}`);
+    inventory = ["m2"];
+    await feed.probe(true);
+    c2 = (await poll(m2, c2)).cursor;
+    fail = true;
+    assert.equal((await poll(m2, c2)).truncated, true, "a failed probe is shared uncertainty");
+    fail = false;
+    assert.equal((await poll(m2, c2)).truncated, true, "recovery from unknown health reports a gap");
+    c2 = (await poll(m2, c2)).cursor;
+    assert.equal((await poll(m2, c2)).truncated, false);
+    feed.receive("missed", { seq: 20, terminals: [] });
+    assert.equal((await poll(m2, c2)).truncated, true, "a feed-wide gap reaches m2/t1");
+  } finally { feed.close(); }
+} else if (scenario === "heartbeat") {
   // A synthetic Core on the default 15-second heartbeat; the bridge's own environment is short.
   mock.timers.enable({ apis: ["setTimeout"] });
   const silence = async (heartbeatMs, expected) => {

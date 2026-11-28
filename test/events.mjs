@@ -199,13 +199,9 @@ try {
     -32602,
   );
   assert.equal(
-    (
-      await s.send("events/poll", {
-        ...args,
-        arguments: { terminal: "missing" },
-      })
-    ).error.code,
-    -32602,
+    (await s.send("events/poll", { ...args, arguments: { terminal: "missing" } })).result.truncated,
+    false,
+    "an address the feed has not seen is accepted",
   );
   const streamId = 801;
   const secondStream = 802;
@@ -484,8 +480,6 @@ try {
     const page = replay.batch(selected, replay.parseCursor(selected, start), 1);
     assert.equal(page.truncated, true);
     assert.equal(page.events[0].data.terminal, "t1");
-    replay.validateFresh(selected, replay.parseCursor(selected, start));
-    assert.throws(() => replay.validateFresh(selected, null), /address from herdr_run/);
     assert.equal(replay.batch(selected, replay.parseCursor(selected, page.cursor)).truncated, false);
     const oldId = page.events[0].eventId;
     replay.receive("event", { seq: 2001, terminal: "t1", type: "finished", data: {} });
@@ -661,7 +655,7 @@ try {
     assert.ok(eventResult.error);
     assert.equal(toolResult.result.isError, undefined);
   } finally { await slowServer.close(); }
-  for (const scenario of ["coverage", "local", "heartbeat"]) {
+  for (const scenario of ["coverage", "local", "fresh", "machine", "heartbeat"]) {
     const child = spawn(process.execPath, [resolve("test/feed-health.mjs"), scenario], {
       env,
       stdio: ["ignore", "pipe", "pipe"],
