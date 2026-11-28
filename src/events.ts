@@ -30,8 +30,6 @@ const invalid = (message: string): never => {
 const missing = (message: string): never => {
   throw new ProtocolError(-32023, message);
 };
-const addressPattern = "^(?:[a-z0-9][a-z0-9_.-]{0,31}/)?t[1-9][0-9bcdfghjkmnpqrstvwxyz]*$";
-const addressRegex = new RegExp(addressPattern);
 const paramsSchema = z
   .object({
     name: z.string(),
@@ -48,7 +46,7 @@ const descriptor = {
   delivery: ["poll", "push"],
   inputSchema: {
     type: "object",
-    properties: { terminal: { type: "string", pattern: addressPattern }, children: { const: true } },
+    properties: { terminal: { type: "string", minLength: 1 }, children: { const: true } },
     oneOf: [{ required: ["terminal"] }, { required: ["children"] }],
     additionalProperties: false,
   },
@@ -83,20 +81,53 @@ export class TerminalEvents {
   private retry: NodeJS.Timeout | undefined;
   private delay = 1000;
   private epoch = randomBytes(12).toString("hex");
+  private gen = 0;
+  private watchdog?: NodeJS.Timeout;
+  private lastProbe = 0;
+  private probing = false;
+  private up = new Set<string>();
   private position = 0;
   private floor = 0;
   private snapshotSeq = 0;
   private records = new Map<string, RecordInfo>();
   private ring: Occurrence[] = [];
   private bus = new EventEmitter();
-  constructor(private readonly caller?: string) {
+  constructor(private readonly caller?: string, private readonly command?: HcClient) {
     this.bus.setMaxListeners(0);
   }
-  private reset() {
-    this.epoch = randomBytes(12).toString("hex");
-    this.position = 0;
-    this.floor = 0;
-    this.ring = [];
+  private gap() {
+    this.gen++;
+    this.bus.emit("change", "gap");
+  }
+  private heartbeatMs() {
+    const value = Number(process.env.HC_HEARTBEAT_MS ?? 15000);
+    return Number.isFinite(value) && value > 0 ? value : 15000;
+  }
+  private arm(client: HcClient) {
+    clearTimeout(this.watchdog);
+    this.watchdog = setTimeout(() => {
+      if (this.client !== client) return;
+      client.close();
+      this.client = null;
+      this.disconnected(new Error("Core event feed timed out"));
+    }, 3 * this.heartbeatMs());
+  }
+  private probe() {
+    if (!this.command || this.probing || Date.now() - this.lastProbe < this.heartbeatMs()) return;
+    this.lastProbe = Date.now();
+    this.probing = true;
+    void this.command.call<any>("machine.list", {}, { timeoutMs: 5000 }).then((result) => {
+      if (this.stopped || !Array.isArray(result?.machines)) return;
+      const next = new Set<string>();
+      const listed = new Set<string>();
+      for (const machine of result.machines) {
+        if (typeof machine.name !== "string") continue;
+        listed.add(machine.name);
+        if (machine.state === "connected") next.add(machine.name);
+      }
+      if ([...this.up].some((name) => listed.has(name) && !next.has(name))) this.gap();
+      this.up = next;
+    }).catch(() => {}).finally(() => { this.probing = false; });
   }
   private seed(terminals: unknown) {
     this.records.clear();
@@ -110,24 +141,31 @@ export class TerminalEvents {
     let pending = true;
     const queue: [string, unknown][] = [];
     const client = new HcClient({
-      onNotification: (m, p) =>
-        pending ? queue.push([m, p]) : this.receive(m, p),
-      onClose: (e) => this.disconnected(e),
+      onNotification: (m, p) => {
+        if (this.client !== client) return;
+        this.arm(client);
+        if (pending) queue.push([m, p]);
+        else this.receive(m, p);
+      },
+      onClose: (e) => { if (this.client === client) { this.client = null; this.disconnected(e); } },
     });
     this.client = client;
+    this.arm(client);
     try {
       const snapshot = await client.call<{ seq: number; terminals: unknown }>(
         "events.subscribe",
         {},
       );
       if (this.stopped || this.client !== client) return;
-      this.reset();
+      if (!snapshot || typeof snapshot.seq !== "number" || !Array.isArray(snapshot.terminals)) throw new Error("Invalid Core snapshot");
+      this.gap();
       this.snapshotSeq = snapshot.seq;
       this.seed(snapshot.terminals);
       this.online = true;
       this.delay = 1000;
       pending = false;
       this.bus.emit("change", "online");
+      this.probe();
       for (const [m, p] of queue) this.receive(m, p);
     } catch (e) {
       if (this.stopped || this.client !== client) return;
@@ -139,6 +177,7 @@ export class TerminalEvents {
   }
   private disconnected(e: Error) {
     if (this.stopped) return;
+    clearTimeout(this.watchdog);
     this.online = false;
     this.error = e.message;
     this.bus.emit("change", "offline");
@@ -151,13 +190,19 @@ export class TerminalEvents {
     }
   }
   private receive(method: string, value: unknown) {
+    this.probe();
     if (!value || typeof value !== "object") return;
     const p = value as Record<string, any>;
     if (method === "missed") {
-      this.reset();
+      if (typeof p.seq !== "number" || !Array.isArray(p.terminals)) {
+        this.client?.close();
+        this.client = null;
+        this.disconnected(new Error("Invalid Core missed snapshot"));
+        return;
+      }
       this.snapshotSeq = p.seq;
       this.seed(p.terminals);
-      this.bus.emit("change", "gap");
+      this.gap();
       return;
     }
     if (
@@ -218,7 +263,7 @@ export class TerminalEvents {
         reason: data.reason ?? null,
       };
     const occurrence: Occurrence = {
-      eventId: `${this.epoch}-${p.seq}`,
+      eventId: `${this.epoch}-${this.position + 1}`,
       name: NAME,
       timestamp: new Date(
         typeof data.finished_ms === "number" ? data.finished_ms : Date.now(),
@@ -263,7 +308,7 @@ export class TerminalEvents {
       const caller = this.caller;
       return { key: `children:${caller}`, matches: (e) => e.parent === caller };
     }
-    if (typeof a.terminal !== "string" || !addressRegex.test(a.terminal))
+    if (typeof a.terminal !== "string" || a.terminal.length === 0)
       return invalid("Supply a terminal address or children");
     const address = a.terminal;
     return {
@@ -271,12 +316,12 @@ export class TerminalEvents {
       matches: (e) => e.data.terminal === address,
     };
   }
-  cursor(scope: Scope, position = this.position) {
+  cursor(scope: Scope, position = this.position, gen = this.gen) {
     return Buffer.from(
-      JSON.stringify([scope.key, this.epoch, position]),
+      JSON.stringify([scope.key, this.epoch, gen, position]),
     ).toString("base64url");
   }
-  parseCursor(scope: Scope, cursor: string | null | undefined): [string, string, number] | null {
+  parseCursor(scope: Scope, cursor: string | null | undefined): [string, string, number, number] | null {
     if (cursor == null)
       return null;
     let parsed: unknown;
@@ -287,66 +332,41 @@ export class TerminalEvents {
     }
     if (
       !Array.isArray(parsed) ||
-      parsed.length !== 3 ||
+      parsed.length !== 4 ||
       typeof parsed[0] !== "string" ||
       typeof parsed[1] !== "string" ||
       !Number.isSafeInteger(parsed[2]) ||
-      parsed[2] < 0
+      parsed[2] < 0 ||
+      !Number.isSafeInteger(parsed[3]) || parsed[3] < 0
     )
       return invalid("Invalid cursor");
     if (parsed[0] !== scope.key)
       return invalid("Cursor belongs to another scope");
-    return parsed as [string, string, number];
+    return parsed as [string, string, number, number];
   }
   batch(
     scope: Scope,
-    parsed: [string, string, number] | null,
+    parsed: [string, string, number, number] | null,
     maxEvents = 100,
     maxAgeMs?: number,
   ) {
-    if (parsed === null)
-      return {
-        events: [] as Occurrence[],
-        cursor: this.cursor(scope),
-        truncated: false,
-        hasMore: false,
-      };
-    if (
-      parsed[1] !== this.epoch ||
-      parsed[2] < this.floor ||
-      parsed[2] > this.position
-    )
-      return {
-        events: [],
-        cursor: this.cursor(scope),
-        truncated: true,
-        hasMore: false,
-      };
-    const candidates = this.ring.filter(
-      (e) => e.position > parsed![2] && scope.matches(e),
-    );
-    const filtered =
-      maxAgeMs === undefined
-        ? candidates
-        : candidates.filter(
-            (e) => Date.parse(e.timestamp) >= Date.now() - maxAgeMs,
-          );
-    const truncated = filtered.length < candidates.length;
-    const events = filtered.slice(0, maxEvents),
-      hasMore = filtered.length > events.length;
+    const pos = parsed === null ? this.position : parsed[3];
+    const from = parsed && (parsed[1] !== this.epoch || pos > this.position) ? this.floor : Math.max(pos, this.floor);
+    const candidates = this.ring.filter((e) => e.position > from && scope.matches(e));
+    const filtered = maxAgeMs === undefined ? candidates : candidates.filter((e) => Date.parse(e.timestamp) >= Date.now() - maxAgeMs);
+    const events = filtered.slice(0, maxEvents);
+    const hasMore = filtered.length > events.length;
     return {
       events,
-      cursor: this.cursor(
-        scope,
-        hasMore ? events[events.length - 1].position : this.position,
-      ),
-      truncated,
+      from: this.cursor(scope, from),
+      cursor: this.cursor(scope, hasMore ? events[events.length - 1].position : this.position),
+      truncated: !!parsed && (parsed[1] !== this.epoch || pos > this.position || parsed[2] < this.gen || pos < this.floor || filtered.length < candidates.length),
       hasMore,
-      replayCursor: this.cursor(
-        scope,
-        events.length ? events[0].position - 1 : this.position,
-      ),
     };
+  }
+  validateFresh(scope: Scope, parsed: [string, string, number, number] | null) {
+    if (parsed === null && scope.key.startsWith("terminal:") && !this.records.has(scope.key.slice(9)))
+      invalid("Unknown terminal; use the address from herdr_run/herdr_list");
   }
   listen(fn: (change: string) => void) {
     this.bus.on("change", fn);
@@ -355,6 +375,7 @@ export class TerminalEvents {
   close() {
     this.stopped = true;
     if (this.retry) clearTimeout(this.retry);
+    clearTimeout(this.watchdog);
     this.client?.close();
     this.bus.removeAllListeners();
   }
@@ -395,6 +416,7 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       const scope = feed.scope(p.arguments);
       const cursor = feed.parseCursor(scope, p.cursor);
       await feed.ready();
+      feed.validateFresh(scope, cursor);
       const result = feed.batch(scope, cursor, p.maxEvents, p.maxAgeMs);
       return {
         resultType: "complete",
@@ -415,137 +437,55 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       const scope = feed.scope(p.arguments);
       const parsedCursor = feed.parseCursor(scope, p.cursor);
       await feed.ready();
-      const first = feed.batch(scope, parsedCursor, 500, p.maxAgeMs);
-      let cursor = p.cursor ?? first.cursor;
-      let closed = false;
-      let running = true;
-      let dirty = false;
-      let offline = false;
-      let recovery = false;
-      let recoveryCursor = "";
-      let failure: unknown;
-      let last = Date.now();
-      let initialTruncationReported = first.truncated;
-      let replayAge = p.maxAgeMs;
-      const heartbeatMs = Math.max(
-        5000,
-        Math.min(60000, p.heartbeatMs ?? 30000),
-      );
-      let finish!: () => void;
-      const done = new Promise<void>((resolve) => {
-        finish = resolve;
-      });
-      const send = async (method: string, params: Record<string, unknown>) => {
-        if (closed || ctx.mcpReq.signal.aborted) return;
-        await ctx.mcpReq.notify({
-          method: `notifications/events/${method}`,
-          params: {
-            ...params,
-            _meta: { "io.modelcontextprotocol/subscriptionId": ctx.mcpReq.id },
-          },
-        });
-        last = Date.now();
-      };
-      const drain = async () => {
-        if (running || closed) return;
-        running = true;
-        try {
-          while (dirty && !closed) {
-            dirty = false;
-            if (offline) {
-              offline = false;
-              await send("error", {
-                error: { code: -32603, message: "Core connection lost" },
-              });
-            }
-            if (recovery) {
-              recovery = false;
-              cursor = recoveryCursor;
-              await send("active", { cursor, truncated: true, heartbeatMs });
-            }
-            let batch = feed.batch(scope, feed.parseCursor(scope, cursor), 500, replayAge);
-            if (batch.truncated && !initialTruncationReported) {
-              cursor =
-                ("replayCursor" in batch ? batch.replayCursor : undefined) ??
-                batch.cursor;
-              await send("active", { cursor, truncated: true, heartbeatMs });
-            }
-            initialTruncationReported = false;
-            do {
-              for (const event of batch.events) {
-                if (recovery || offline || closed) break;
-                cursor = feed.cursor(scope, event.position);
-                await send("event", { ...wire(event), cursor });
-              }
-              if (recovery || offline || closed) break;
-              cursor = batch.cursor;
-              if (!batch.hasMore) break;
-              batch = feed.batch(scope, feed.parseCursor(scope, cursor), 500, replayAge);
-            } while (true);
-            replayAge = undefined;
-          }
-        } catch (e) {
-          failure = e;
-          closed = true;
-          finish();
-        } finally {
-          running = false;
-        }
-      };
-      const schedule = () => {
-        dirty = true;
-        void drain();
-      };
+      feed.validateFresh(scope, parsedCursor);
+      let cur = p.cursor ?? feed.cursor(scope);
+      const heartbeatMs = Math.max(5000, Math.min(60000, p.heartbeatMs ?? 30000));
+      let changed = false, offline = false, reportedOffline = false;
+      let wake: (() => void) | undefined;
       const unlisten = feed.listen((change) => {
+        changed = true;
         if (change === "offline") offline = true;
-        else if (change === "online" || change === "gap") {
-          recovery = true;
-          recoveryCursor = feed.cursor(scope);
-        }
-        schedule();
+        if (change === "online") { offline = false; reportedOffline = false; }
+        wake?.();
       });
-      const timer = setInterval(() => {
-        if (!running && Date.now() - last >= heartbeatMs) {
-          // Serialize heartbeats with the same drain as events.
-          running = true;
-          void send("heartbeat", { cursor })
-            .catch((e) => {
-              failure = e;
-              closed = true;
-              finish();
-            })
-            .finally(() => {
-              running = false;
-              if (dirty) void drain();
-            });
-        }
-      }, 1000);
-      const abort = () => {
-        closed = true;
-        finish();
-      };
-      ctx.mcpReq.signal.addEventListener("abort", abort, { once: true });
+      const abort = () => wake?.();
+      ctx.mcpReq.signal.addEventListener("abort", abort);
+      const send = (method: string, params: Record<string, unknown>) => ctx.mcpReq.notify({
+        method: `notifications/events/${method}`,
+        params: { ...params, _meta: { "io.modelcontextprotocol/subscriptionId": ctx.mcpReq.id } },
+      });
       try {
-        if (first.truncated)
-          cursor =
-            ("replayCursor" in first ? first.replayCursor : undefined) ??
-            first.cursor;
-        await send("active", {
-          cursor,
-          truncated: first.truncated,
-          heartbeatMs,
-        });
-        running = false;
-        schedule();
-        if (ctx.mcpReq.signal.aborted) abort();
-        await done;
+        let first = true;
+        let age = p.maxAgeMs;
+        while (!ctx.mcpReq.signal.aborted) {
+          changed = false;
+          if (offline && !reportedOffline) {
+            await send("error", { error: { code: -32603, message: "Core connection lost" } });
+            reportedOffline = true;
+          }
+          const batch = feed.batch(scope, feed.parseCursor(scope, cur), 500, age);
+          if (first || batch.truncated) await send("active", { cursor: batch.from, truncated: batch.truncated, heartbeatMs });
+          first = false;
+          for (const event of batch.events) {
+            if (ctx.mcpReq.signal.aborted) break;
+            const next = feed.cursor(scope, event.position, feed.parseCursor(scope, batch.from)![2]);
+            await send("event", { ...wire(event), cursor: next });
+            cur = next;
+          }
+          if (ctx.mcpReq.signal.aborted) break;
+          if (!batch.hasMore) { cur = batch.cursor; age = undefined; }
+          if (batch.hasMore || changed) continue;
+          const timedOut = await new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => { wake = undefined; resolve(true); }, heartbeatMs);
+            wake = () => { clearTimeout(timer); wake = undefined; resolve(false); };
+            if (ctx.mcpReq.signal.aborted || changed) wake();
+          });
+          if (timedOut && !ctx.mcpReq.signal.aborted) await send("heartbeat", { cursor: cur });
+        }
       } finally {
-        closed = true;
-        clearInterval(timer);
         unlisten();
         ctx.mcpReq.signal.removeEventListener("abort", abort);
       }
-      if (failure) throw failure;
       return { resultType: "complete", _meta: { "io.modelcontextprotocol/subscriptionId": ctx.mcpReq.id } };
     },
   );

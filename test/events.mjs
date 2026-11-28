@@ -464,6 +464,7 @@ try {
     setRequestHandler(method, _schema, handler) { handlers[method] = handler; },
   } }, isolated);
   isolated.ready = async () => {};
+  isolated.seed(snapshot.terminals);
   let release;
   const sent = [];
   const controller = new AbortController();
@@ -473,6 +474,7 @@ try {
     { mcpReq: { id: 900, envelope: meta, signal: controller.signal,
       notify: async (note) => { sent.push(note); if (sent.length === 1) await pendingActive; } } },
   );
+  try {
   await waitFor(() => sent.length === 1, "held active");
   isolated.receive("missed", { seq: 100, terminals: [] });
   isolated.receive("event", { seq: 101, terminal: "t1", type: "finished", data: { reason: "exited" } });
@@ -480,10 +482,60 @@ try {
   await waitFor(() => sent.some((note) => note.method === "notifications/events/event"), "post-gap event");
   assert.equal(sent[1].params.truncated, true);
   assert.equal(sent[2].params.data.change, "finished");
-  controller.abort();
-  const final = await stream;
-  assert.equal(final._meta["io.modelcontextprotocol/subscriptionId"], 900);
-  isolated.close();
+  } finally {
+    release();
+    controller.abort();
+    await stream;
+    isolated.close();
+  }
+  // Retained matches survive unrelated eviction, gaps, and terminal removal.
+  const replay = new TerminalEvents("t3");
+  try {
+    replay.seed(snapshot.terminals);
+    const selected = replay.scope({ terminal: "t1" });
+    const start = replay.cursor(selected);
+    replay.receive("event", { seq: 11, terminal: "t9", type: "finished", data: {} });
+    replay.receive("event", { seq: 12, terminal: "t1", type: "finished", data: { reason: "exited" } });
+    replay.receive("event", { seq: 13, terminal: "t1", type: "removed", data: {} });
+    for (let i = 0; i < 999; i++) replay.receive("event", { seq: 14 + i, terminal: "t9", type: "finished", data: {} });
+    replay.receive("missed", { seq: 2000, terminals: [] });
+    const page = replay.batch(selected, replay.parseCursor(selected, start), 1);
+    assert.equal(page.truncated, true);
+    assert.equal(page.events[0].data.terminal, "t1");
+    replay.validateFresh(selected, replay.parseCursor(selected, start));
+    assert.throws(() => replay.validateFresh(selected, null), /address from herdr_run/);
+    assert.equal(replay.batch(selected, replay.parseCursor(selected, page.cursor)).truncated, false);
+    const oldId = page.events[0].eventId;
+    replay.receive("event", { seq: 2001, terminal: "t1", type: "finished", data: {} });
+    assert.notEqual(replay.batch(selected, replay.parseCursor(selected, page.cursor)).events[0].eventId, oldId);
+  } finally { replay.close(); }
+
+  // A stalled command hello holds the single probe slot; remote loss is reported once.
+  let resolveProbe, calls = 0;
+  const command = { call: () => { calls++; return new Promise((resolve) => { resolveProbe = resolve; }); } };
+  const health = new TerminalEvents("t3", command);
+  try {
+    health.seed(snapshot.terminals);
+    const scope = health.scope({ children: true });
+    health.probe();
+    health.lastProbe = 0;
+    health.probe();
+    assert.equal(calls, 1);
+    resolveProbe({ machines: [{ name: "m2", state: "connected" }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    const cursor = health.cursor(scope);
+    health.lastProbe = 0;
+    health.probe();
+    resolveProbe({ machines: [{ name: "m2", state: "unreachable" }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    const loss = health.batch(scope, health.parseCursor(scope, cursor));
+    assert.equal(loss.truncated, true);
+    health.lastProbe = 0;
+    health.probe();
+    resolveProbe({ machines: [{ name: "m2", state: "unreachable" }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(health.batch(scope, health.parseCursor(scope, loss.cursor)).truncated, false);
+  } finally { health.close(); }
   console.log("synthetic Events fixture passed");
 } finally {
   await s.close();

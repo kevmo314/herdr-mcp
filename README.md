@@ -125,9 +125,13 @@ Arguments name exactly one scope:
 - `{"children": true}`: the caller's (`HC_TERMINAL_ID`) direct children, on any machine.
 
 Replay: a `null` cursor starts from now. A stored cursor replays from an in-memory buffer of recent
-occurrences. `truncated: true` with a fresh cursor means events may be missing (server restart,
-Core reconnect or missed events, or a cursor older than the buffer); resync with `herdr_list` /
-`herdr_get` and continue from the new cursor.
+occurrences, including retained matches after a gap or terminal removal. A fresh terminal scope must
+use a known address. `truncated: true` means events may be missing: the bridge restarted, Core
+reconnected or reported missed events, the feed went silent, a previously connected remote machine
+became unreachable, or the cursor fell behind the buffer. Resync with `herdr_list` / `herdr_get`
+and continue from the returned cursor. Replay is at least once; deduplicate using `eventId`. A short
+remote outage between checks may go unnoticed. A `done` status and a subsequent `finished` event
+are separate occurrences; the latter carries exit details.
 
 Bootstrap polling or wait for the stream's `active` notification before launching helpers; the
 feed starts on the first poll or stream request, so earlier fast completions cannot be replayed.

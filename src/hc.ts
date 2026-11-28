@@ -161,23 +161,27 @@ export class HcClient {
     else p.resolve(msg.result);
   }
 
-  private rawCall(child: ChildProcessWithoutNullStreams, method: string, params: unknown): Promise<unknown> {
+  private rawCall(child: ChildProcessWithoutNullStreams, method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { method, resolve, reject });
+      const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${method}: timed out`));
+      }, timeoutMs);
+      this.pending.set(id, { method, resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
       const ok = child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
       if (!ok) child.stdin.once("drain", () => {});
     });
   }
 
   /** Call a herdr-core method. Null and undefined params are dropped. */
-  async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  async call<T = unknown>(method: string, params: Record<string, unknown> = {}, options: { timeoutMs?: number } = {}): Promise<T> {
     await this.connect();
     const child = this.child;
     if (!child) throw new Error(`${method}: not connected to herdr-core`);
     const clean: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) clean[k] = v;
-    return (await this.rawCall(child, method, clean)) as T;
+    return (await this.rawCall(child, method, clean, options.timeoutMs)) as T;
   }
 
   close() {
