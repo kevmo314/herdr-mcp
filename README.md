@@ -57,7 +57,7 @@ claude mcp add herdr -- npx -y herdr-mcp
 | `HC_SESSION` | The hc session to reach, as for `hc` itself |
 | `HC_TERMINAL_ID` | Set automatically inside a Herdr terminal. Passed as the caller, so terminals you start are your children and `herdr_wait` with `children` works. |
 | `HERDR_MCP_EVENTS` | `1` turns on [Events (experimental)](#events-experimental) for clients on MCP `2026-07-28`. Off by default. |
-| `HC_HEARTBEAT_MS` | Events only: the Core heartbeat interval the bridge expects (default and minimum `15000`, Core's default). It reconnects the feed after three missed heartbeats and checks machine state at most this often. Values below `15000` are ignored; if your Core uses a longer heartbeat, set the same value here, because the bridge cannot read it from Core. |
+| `HC_HEARTBEAT_MS` | Events only: the Core heartbeat interval the bridge expects (default and minimum `15000`, Core's default). The feed reconnects after three missed heartbeats. If your Core uses a longer heartbeat, set the same value here; the bridge cannot read it from Core. |
 
 ## Tools
 
@@ -113,7 +113,7 @@ With `HERDR_MCP_EVENTS=1`, clients on MCP `2026-07-28` can subscribe to helper s
 changes through the [Events extension](https://modelcontextprotocol.io/extensions/events/overview)
 (`io.modelcontextprotocol/events`, Beta,
 [normative spec](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx)).
-It is advertised only in `server/discover`; other clients see no change and keep `herdr_wait`.
+It is advertised only in `server/discover`; other clients are not offered it and keep the same tools, `herdr_wait` included.
 
 `events/list` offers one event, `terminal.status`, for a terminal that becomes `idle`, `done`,
 `blocked` or `error`, changes blocked kind, exits, is lost, or is restarted. The payload names the terminal, its machine
@@ -128,21 +128,16 @@ Arguments name exactly one scope:
 Replay: a `null` cursor starts from now. A stored cursor replays from an in-memory buffer of recent
 occurrences, including retained matches after a gap or terminal removal. A fresh terminal scope must
 use a known address. `truncated: true` means events may be missing: the bridge restarted, Core
-reconnected or reported missed events, a source is unobserved or disconnected, a connected machine
-disappeared, or the cursor fell behind the buffer. Cursor polls remain truncated while coverage is
-uncertain and report a gap once more after recovery. Resync with `herdr_list` / `herdr_get` and
-continue from the returned cursor. Replay is at least once; deduplicate using `eventId`. A
-cursor poll for children or a machine-qualified terminal checks machine state before returning. Push
-observes Core missed/reconnect signals and sampled machine state; a short outage may go unnoticed if
-Core does not report it. A completed status check cannot guarantee future coverage at every instant.
-A `done` status and a subsequent `finished` event
-are separate occurrences; the latter carries exit details.
+reconnected or reported missed events, Core or a machine is unobserved or disconnected, a connected
+machine disappeared, or the cursor fell behind the buffer. Cursor polls stay truncated while coverage is uncertain and report a gap once
+more after recovery. Resync with `herdr_list` / `herdr_get` and continue from the returned cursor.
+Replay can repeat events; deduplicate using `eventId`. Machine state affects only `children` and
+machine-qualified scopes such as `m2/t1`; a local terminal is truncated only by a gap in Core's own
+feed. Machine state is sampled, so a short remote outage may go unnoticed if Core does not report it.
+A `done` status and a later `finished` event are separate occurrences; the latter carries exit details.
 
 Bootstrap polling or wait for the stream's `active` notification before launching helpers; the
 feed starts on the first poll or stream request, so earlier fast completions cannot be replayed.
-
-Machine state only affects scopes that can involve another machine (`children`, or a terminal on
-a machine such as `m2/t1`); a local terminal is truncated only by a gap in Core's own feed.
 
 Delivery: `events/poll`, and `events/stream` (push) where `events/list` lists `push`. Webhook is
 not offered.
