@@ -591,7 +591,7 @@ try {
   const degradedAbort = new AbortController();
   const degradedNotes = [];
   const degradedStream = degradedHandlers["events/stream"](
-    { name: args.name, arguments: { terminal: "t1" }, cursor: degraded.cursor(degraded.scope({ terminal: "t1" })) },
+    { name: args.name, arguments: { terminal: "m2/t1" }, cursor: degraded.cursor(degraded.scope({ terminal: "m2/t1" })) },
     { mcpReq: { id: 902, envelope: meta, signal: degradedAbort.signal,
       notify: async (note) => { degradedNotes.push(note); } } },
   );
@@ -700,9 +700,9 @@ try {
     assert.ok(eventResult.error);
     assert.equal(toolResult.result.isError, undefined);
   } finally { await slowServer.close(); }
-  for (const scenario of ["coverage", "hello"]) {
-    const child = spawn(process.execPath, [resolve("test/r5-fixes.mjs"), scenario], {
-      env: { ...env, FIXTURE_MARKER: join(home, `r5-${scenario}`), FIXTURE_SLOW_HELLO: "1" },
+  for (const scenario of ["coverage", "local", "heartbeat", "hello"]) {
+    const child = spawn(process.execPath, [resolve("test/feed-health.mjs"), scenario], {
+      env: { ...env, FIXTURE_MARKER: join(home, `health-${scenario}`), FIXTURE_SLOW_HELLO: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let errors = "";

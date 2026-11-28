@@ -23,7 +23,10 @@ type Occurrence = {
   position: number;
   parent: string | null;
 };
-type Scope = { key: string; matches: (event: Occurrence) => boolean };
+// `remote`: the scope can involve another machine, so machine health bears on its coverage.
+type Scope = { key: string; remote: boolean; matches: (event: Occurrence) => boolean };
+// Core's default heartbeat; plain subscriptions do not negotiate it.
+const CORE_HEARTBEAT_MS = 15000;
 const invalid = (message: string): never => {
   throw new ProtocolError(-32602, message);
 };
@@ -81,6 +84,7 @@ export class TerminalEvents {
   private delay = 1000;
   private epoch = randomBytes(12).toString("hex");
   private gen = 0;
+  private feedGap = 0;
   private watchdog?: NodeJS.Timeout;
   private lastProbe = 0;
   private probing: Promise<void> | null = null;
@@ -94,13 +98,14 @@ export class TerminalEvents {
   constructor(private readonly caller?: string, private readonly command?: HcClient) {
     this.bus.setMaxListeners(0);
   }
-  private gap() {
+  private gap(feedWide = true) {
     this.gen++;
+    if (feedWide) this.feedGap = this.gen;
     this.bus.emit("change", "gap");
   }
   private heartbeatMs() {
-    const value = Number(process.env.HC_HEARTBEAT_MS ?? 15000);
-    return Number.isFinite(value) && value > 0 ? value : 15000;
+    const value = Number(process.env.HC_HEARTBEAT_MS);
+    return Number.isFinite(value) ? Math.max(CORE_HEARTBEAT_MS, value) : CORE_HEARTBEAT_MS;
   }
   private arm(client: HcClient) {
     clearTimeout(this.watchdog);
@@ -119,28 +124,28 @@ export class TerminalEvents {
       if (this.stopped) return;
       if (!Array.isArray(result?.machines) || result.machines.some((m: any) =>
         !m || typeof m.name !== "string" || typeof m.state !== "string")) throw new Error("Invalid machine list");
-      const before = this.uncertain();
+      const before = this.uncertain(true);
       const next = new Map<string, boolean>(result.machines.map((m: any) => [m.name, m.state === "connected"]));
       const lost = this.machines && [...this.machines].some(([name, connected]) => connected && next.get(name) !== true);
       this.machines = next;
-      const after = this.uncertain();
-      if (lost || (before && !after)) this.gap();
+      const after = this.uncertain(true);
+      if (lost || (before && !after)) this.gap(false);
       else if (before !== after) this.bus.emit("change", "coverage");
     }).catch(() => {
       if (this.stopped) return;
-      const before = this.uncertain();
+      const before = this.uncertain(true);
       this.machines = null;
-      if (!before) this.gap();
+      if (!before) this.gap(false);
       else this.bus.emit("change", "coverage");
     }).finally(() => { this.probing = null; });
     return this.probing;
   }
   async pollCoverage(scope: Scope, cursor: [string, string, number, number] | null) {
-    if (cursor && this.online && (scope.key.startsWith("children:") || scope.key.slice(9).includes("/")))
+    if (cursor && this.online && scope.remote)
       await this.probe(true);
   }
-  uncertain() {
-    return !this.online || (!!this.command && (this.machines === null || [...this.machines.values()].some((connected) => !connected)));
+  uncertain(remote: boolean) {
+    return !this.online || (remote && !!this.command && (this.machines === null || [...this.machines.values()].some((connected) => !connected)));
   }
 
   private seed(terminals: unknown) {
@@ -323,11 +328,11 @@ export class TerminalEvents {
     if ("children" in a) {
       if (!this.caller) return invalid("children requires HC_TERMINAL_ID");
       const caller = this.caller;
-      return { key: `children:${caller}`, matches: (e) => e.parent === caller };
+      return { key: `children:${caller}`, remote: true, matches: (e) => e.parent === caller };
     }
     const address = a.terminal;
     return {
-      key: `terminal:${address}`,
+      key: `terminal:${address}`, remote: address.includes("/"),
       matches: (e) => e.data.terminal === address,
     };
   }
@@ -371,13 +376,13 @@ export class TerminalEvents {
     const filtered = maxAgeMs === undefined ? candidates : candidates.filter((e) => Date.parse(e.timestamp) >= Date.now() - maxAgeMs);
     const events = filtered.slice(0, maxEvents);
     const hasMore = filtered.length > events.length;
-    const stale = !!parsed && (parsed[1] !== this.epoch || pos > this.position || parsed[2] < this.gen || pos < this.floor || filtered.length < candidates.length);
+    const stale = !!parsed && (parsed[1] !== this.epoch || pos > this.position || parsed[2] < (scope.remote ? this.gen : this.feedGap) || pos < this.floor || filtered.length < candidates.length);
     return {
       events,
       stale,
       from: this.cursor(scope, from),
       cursor: this.cursor(scope, hasMore ? events[events.length - 1].position : this.position),
-      truncated: !!parsed && (stale || this.uncertain()),
+      truncated: !!parsed && (stale || this.uncertain(scope.remote)),
       hasMore,
     };
   }
@@ -484,10 +489,10 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
           const batch = feed.batch(scope, first && parsedCursor === null ? null : feed.parseCursor(scope, cur), 500, age);
           if (first || batch.stale) await send("active", { cursor: batch.from, truncated: batch.truncated, heartbeatMs });
           first = false;
-          if (feed.uncertain() && !warned) {
+          if (feed.uncertain(scope.remote) && !warned) {
             await send("error", { error: { code: -32603, message: "Core event coverage uncertain" } });
             warned = true;
-          } else if (!feed.uncertain()) warned = false;
+          } else if (!feed.uncertain(scope.remote)) warned = false;
           for (const event of batch.events) {
             if (ctx.mcpReq.signal.aborted) break;
             const next = feed.cursor(scope, event.position, feed.parseCursor(scope, batch.from)![2]);

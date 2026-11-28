@@ -57,6 +57,7 @@ claude mcp add herdr -- npx -y herdr-mcp
 | `HC_SESSION` | The hc session to reach, as for `hc` itself |
 | `HC_TERMINAL_ID` | Set automatically inside a Herdr terminal. Passed as the caller, so terminals you start are your children and `herdr_wait` with `children` works. |
 | `HERDR_MCP_EVENTS` | `1` turns on [Events (experimental)](#events-experimental) for clients on MCP `2026-07-28`. Off by default. |
+| `HC_HEARTBEAT_MS` | Events only: the Core heartbeat interval the bridge expects (default and minimum `15000`, Core's default). It reconnects the feed after three missed heartbeats and checks machine state at most this often. Values below `15000` are ignored; if your Core uses a longer heartbeat, set the same value here, because the bridge cannot read it from Core. |
 
 ## Tools
 
@@ -139,6 +140,9 @@ are separate occurrences; the latter carries exit details.
 
 Bootstrap polling or wait for the stream's `active` notification before launching helpers; the
 feed starts on the first poll or stream request, so earlier fast completions cannot be replayed.
+
+Machine state only affects scopes that can involve another machine (`children`, or a terminal on
+a machine such as `m2/t1`); a local terminal is truncated only by a gap in Core's own feed.
 
 Delivery: `events/poll`, and `events/stream` (push) where `events/list` lists `push`. Webhook is
 not offered.
