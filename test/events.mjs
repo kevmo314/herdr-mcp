@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
+import { TerminalEvents, registerEvents } from "../dist/events.js";
 
 const home = mkdtempSync(join(tmpdir(), "herdr-events-"));
 const pids = join(home, "pids"),
@@ -59,9 +60,13 @@ writeFileSync(
           reason: "exited",
           finished_ms: Date.now() - 60000,
         }),
+        event(13.1, "t1", "removed", {}),
         event(14, "m2/t1", "status", {
           status: { state: "blocked", kind: "question" },
         }),
+        event(15, "m2/t1", "status", { status: { state: "blocked", kind: "permission" } }),
+        event(16, "m2/t1", "lost", { signal: 9, reason: "signaled" }),
+        event(17, "m2/t1", "status", { status: null }),
       ],
       [
         {
@@ -172,7 +177,7 @@ try {
   );
   const listing = await s.send("events/list");
   assert.deepEqual(listing.result.events[0].delivery, ["poll", "push"]);
-  const args = { name: "terminal.status", arguments: { terminal: "alpha" } };
+  const args = { name: "terminal.status", arguments: { terminal: "t1" } };
   const initial = await s.send("events/poll", args);
   assert.equal(initial.result.events.length, 0);
   assert.ok(existsSync(pids + ".feed"));
@@ -198,7 +203,7 @@ try {
         arguments: { terminal: "missing" },
       })
     ).error.code,
-    -32023,
+    -32602,
   );
   const streamId = 801;
   const secondStream = 802;
@@ -265,8 +270,10 @@ try {
   });
   assert.deepEqual(
     remote.result.events.map((e) => e.data.terminal),
-    ["t1", "t1", "m2/t1"],
+    ["t1", "t1", "m2/t1", "m2/t1", "m2/t1"],
   );
+  assert.equal(remote.result.events[3].data.kind, "permission");
+  assert.deepEqual(remote.result.events[4].data.exit, { code: null, signal: 9, reason: "signaled" });
   const age = await s.send("events/poll", {
     ...args,
     cursor: initial.result.cursor,
@@ -344,6 +351,11 @@ try {
   assert.equal(missed.result.events.length, 0);
   process.kill(feed, "SIGUSR1");
   await pause(100);
+  const acrossGap = await s.send("events/poll", {
+    ...args,
+    cursor: next.result.cursor,
+  });
+  assert.equal(acrossGap.result.truncated, true);
   const beforeReconnect = await s.send("events/poll", {
     ...args,
     cursor: missed.result.cursor,
@@ -443,6 +455,35 @@ try {
   } finally {
     await sdk.close();
   }
+  // A gap can arrive while the initial active notification is still in flight.
+  // Events after the gap must be replayed from the gap, not the later head.
+  const isolated = new TerminalEvents("t3");
+  const handlers = {};
+  registerEvents({ server: {
+    registerCapabilities() {},
+    setRequestHandler(method, _schema, handler) { handlers[method] = handler; },
+  } }, isolated);
+  isolated.ready = async () => {};
+  let release;
+  const sent = [];
+  const controller = new AbortController();
+  const pendingActive = new Promise((resolve) => { release = resolve; });
+  const stream = handlers["events/stream"](
+    { name: args.name, arguments: { terminal: "t1" } },
+    { mcpReq: { id: 900, envelope: meta, signal: controller.signal,
+      notify: async (note) => { sent.push(note); if (sent.length === 1) await pendingActive; } } },
+  );
+  await waitFor(() => sent.length === 1, "held active");
+  isolated.receive("missed", { seq: 100, terminals: [] });
+  isolated.receive("event", { seq: 101, terminal: "t1", type: "finished", data: { reason: "exited" } });
+  release();
+  await waitFor(() => sent.some((note) => note.method === "notifications/events/event"), "post-gap event");
+  assert.equal(sent[1].params.truncated, true);
+  assert.equal(sent[2].params.data.change, "finished");
+  controller.abort();
+  const final = await stream;
+  assert.equal(final._meta["io.modelcontextprotocol/subscriptionId"], 900);
+  isolated.close();
   console.log("synthetic Events fixture passed");
 } finally {
   await s.close();

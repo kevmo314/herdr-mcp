@@ -17,6 +17,8 @@ Addresses: a terminal is "t7", a name ("review"), or "machine/t7" on another mac
 
 Delegate work: herdr_run with background=true (never stream an agent's screen), a name, a cwd, and the whole task as the first message via "task" (a send to a booting agent can be dropped; check first_message.sent). Prefer a template from herdr_templates when one fits. Then keep doing useful work and herdr_wait on it (terminal or children) instead of polling. Read results with herdr_read; never infer success from an expected outcome.
 
+When using the opt-in MCP Events extension, bootstrap events/poll or wait for events/stream active before starting helpers, so fast completions are captured. Terminal scopes use Core addresses from herdr_list.
+
 Status comes from the program's own reports: idle, working, done, blocked, error; plain programs report none. "blocked" means a person is needed: read the screen and ask the user; do not force a send to bypass a permission decision.
 
 Clean up only terminals you started (herdr_kill, then herdr_rm). Never stop or restart the user's core: it affects every terminal.

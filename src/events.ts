@@ -12,7 +12,6 @@ const NAME = "terminal.status";
 const VERSION = "2026-07-28";
 type RecordInfo = {
   address: string;
-  name?: string | null;
   parent?: string | null;
   status?: { state?: string; kind?: string } | null;
 };
@@ -31,6 +30,8 @@ const invalid = (message: string): never => {
 const missing = (message: string): never => {
   throw new ProtocolError(-32023, message);
 };
+const addressPattern = "^(?:[a-z0-9][a-z0-9_.-]{0,31}/)?t[1-9][0-9bcdfghjkmnpqrstvwxyz]*$";
+const addressRegex = new RegExp(addressPattern);
 const paramsSchema = z
   .object({
     name: z.string(),
@@ -47,7 +48,7 @@ const descriptor = {
   delivery: ["poll", "push"],
   inputSchema: {
     type: "object",
-    properties: { terminal: { type: "string" }, children: { const: true } },
+    properties: { terminal: { type: "string", pattern: addressPattern }, children: { const: true } },
     oneOf: [{ required: ["terminal"] }, { required: ["children"] }],
     additionalProperties: false,
   },
@@ -102,7 +103,7 @@ export class TerminalEvents {
     if (!Array.isArray(terminals)) return;
     for (const item of terminals)
       if (item && typeof item === "object" && typeof item.address === "string")
-        this.records.set(item.address, item as RecordInfo);
+        this.records.set(item.address, { address: item.address, parent: item.parent, status: item.status });
   }
   private async connect() {
     if (this.stopped) return;
@@ -126,8 +127,8 @@ export class TerminalEvents {
       this.online = true;
       this.delay = 1000;
       pending = false;
-      for (const [m, p] of queue) this.receive(m, p);
       this.bus.emit("change", "online");
+      for (const [m, p] of queue) this.receive(m, p);
     } catch (e) {
       if (this.stopped || this.client !== client) return;
       this.error = e instanceof Error ? e.message : String(e);
@@ -170,7 +171,7 @@ export class TerminalEvents {
       type = p.type as string,
       data = p.data ?? {};
     if (type === "created") {
-      this.records.set(address, { ...data, address });
+      this.records.set(address, { address, parent: data.parent, status: data.status });
       return;
     }
     const record = this.records.get(address) ?? { address };
@@ -183,19 +184,21 @@ export class TerminalEvents {
     if (type === "status") {
       const next = data.status as RecordInfo["status"];
       const word = next?.state ?? null;
+      const previousKind = record.status?.kind;
       record.status = next;
       this.records.set(address, record);
       if (
         word === "working" ||
-        word === status ||
-        (word === null && status !== null && status !== "working")
+        word === null ||
+        (word === status && !(word === "blocked" && next?.kind !== previousKind))
       )
         return;
       status = word;
       kind = next?.kind;
     } else if (!["finished", "lost", "restarted"].includes(type)) return;
     if (type === "restarted") {
-      Object.assign(record, data, { address });
+      record.parent = data.parent;
+      record.status = data.status;
       this.records.set(address, record);
       status = record.status?.state ?? null;
     }
@@ -208,7 +211,7 @@ export class TerminalEvents {
       status,
     };
     if (kind) payload.kind = kind;
-    if (type === "finished")
+    if (type === "finished" || type === "lost")
       payload.exit = {
         code: data.exit_code ?? null,
         signal: data.signal ?? null,
@@ -260,21 +263,9 @@ export class TerminalEvents {
       const caller = this.caller;
       return { key: `children:${caller}`, matches: (e) => e.parent === caller };
     }
-    if (typeof a.terminal !== "string" || !a.terminal)
-      return invalid("Supply terminal or children");
-    const target = a.terminal;
-    const exact = this.records.get(target);
-    const matches = exact
-      ? [exact]
-      : [...this.records.values()].filter(
-          (r) =>
-            r.name === target ||
-            (r.address.includes("/") &&
-              `${r.address.split("/")[0]}/${r.name}` === target),
-        );
-    if (!matches.length) return missing(`Unknown terminal: ${target}`);
-    if (matches.length !== 1) return invalid(`Ambiguous terminal: ${target}`);
-    const address = matches[0].address;
+    if (typeof a.terminal !== "string" || !addressRegex.test(a.terminal))
+      return invalid("Supply a terminal address or children");
+    const address = a.terminal;
     return {
       key: `terminal:${address}`,
       matches: (e) => e.data.terminal === address,
@@ -285,19 +276,9 @@ export class TerminalEvents {
       JSON.stringify([scope.key, this.epoch, position]),
     ).toString("base64url");
   }
-  batch(
-    scope: Scope,
-    cursor: string | null | undefined,
-    maxEvents = 100,
-    maxAgeMs?: number,
-  ) {
+  parseCursor(scope: Scope, cursor: string | null | undefined): [string, string, number] | null {
     if (cursor == null)
-      return {
-        events: [] as Occurrence[],
-        cursor: this.cursor(scope),
-        truncated: false,
-        hasMore: false,
-      };
+      return null;
     let parsed: unknown;
     try {
       parsed = JSON.parse(Buffer.from(cursor, "base64url").toString());
@@ -315,6 +296,21 @@ export class TerminalEvents {
       return invalid("Invalid cursor");
     if (parsed[0] !== scope.key)
       return invalid("Cursor belongs to another scope");
+    return parsed as [string, string, number];
+  }
+  batch(
+    scope: Scope,
+    parsed: [string, string, number] | null,
+    maxEvents = 100,
+    maxAgeMs?: number,
+  ) {
+    if (parsed === null)
+      return {
+        events: [] as Occurrence[],
+        cursor: this.cursor(scope),
+        truncated: false,
+        hasMore: false,
+      };
     if (
       parsed[1] !== this.epoch ||
       parsed[2] < this.floor ||
@@ -396,9 +392,10 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
     async (p, ctx) => {
       revision(ctx);
       if (p.name !== NAME) return missing(`Unknown event: ${p.name}`);
-      await feed.ready();
       const scope = feed.scope(p.arguments);
-      const result = feed.batch(scope, p.cursor, p.maxEvents, p.maxAgeMs);
+      const cursor = feed.parseCursor(scope, p.cursor);
+      await feed.ready();
+      const result = feed.batch(scope, cursor, p.maxEvents, p.maxAgeMs);
       return {
         resultType: "complete",
         cursor: result.cursor,
@@ -415,15 +412,18 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
     async (p, ctx) => {
       revision(ctx);
       if (p.name !== NAME) return missing(`Unknown event: ${p.name}`);
-      await feed.ready();
       const scope = feed.scope(p.arguments);
-      const first = feed.batch(scope, p.cursor, 500, p.maxAgeMs);
+      const parsedCursor = feed.parseCursor(scope, p.cursor);
+      await feed.ready();
+      const first = feed.batch(scope, parsedCursor, 500, p.maxAgeMs);
       let cursor = p.cursor ?? first.cursor;
       let closed = false;
       let running = true;
       let dirty = false;
       let offline = false;
       let recovery = false;
+      let recoveryCursor = "";
+      let failure: unknown;
       let last = Date.now();
       let initialTruncationReported = first.truncated;
       let replayAge = p.maxAgeMs;
@@ -460,10 +460,10 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
             }
             if (recovery) {
               recovery = false;
-              cursor = feed.cursor(scope);
+              cursor = recoveryCursor;
               await send("active", { cursor, truncated: true, heartbeatMs });
             }
-            let batch = feed.batch(scope, cursor, 500, replayAge);
+            let batch = feed.batch(scope, feed.parseCursor(scope, cursor), 500, replayAge);
             if (batch.truncated && !initialTruncationReported) {
               cursor =
                 ("replayCursor" in batch ? batch.replayCursor : undefined) ??
@@ -480,11 +480,12 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
               if (recovery || offline || closed) break;
               cursor = batch.cursor;
               if (!batch.hasMore) break;
-              batch = feed.batch(scope, cursor, 500, replayAge);
+              batch = feed.batch(scope, feed.parseCursor(scope, cursor), 500, replayAge);
             } while (true);
             replayAge = undefined;
           }
-        } catch {
+        } catch (e) {
+          failure = e;
           closed = true;
           finish();
         } finally {
@@ -497,7 +498,10 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
       };
       const unlisten = feed.listen((change) => {
         if (change === "offline") offline = true;
-        else if (change === "online" || change === "gap") recovery = true;
+        else if (change === "online" || change === "gap") {
+          recovery = true;
+          recoveryCursor = feed.cursor(scope);
+        }
         schedule();
       });
       const timer = setInterval(() => {
@@ -505,7 +509,8 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
           // Serialize heartbeats with the same drain as events.
           running = true;
           void send("heartbeat", { cursor })
-            .catch(() => {
+            .catch((e) => {
+              failure = e;
               closed = true;
               finish();
             })
@@ -540,7 +545,8 @@ export function registerEvents(server: McpServer, feed: TerminalEvents) {
         unlisten();
         ctx.mcpReq.signal.removeEventListener("abort", abort);
       }
-      return { resultType: "complete" };
+      if (failure) throw failure;
+      return { resultType: "complete", _meta: { "io.modelcontextprotocol/subscriptionId": ctx.mcpReq.id } };
     },
   );
 }

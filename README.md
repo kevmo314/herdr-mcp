@@ -115,12 +115,13 @@ changes through the [Events extension](https://modelcontextprotocol.io/extension
 It is advertised only in `server/discover`; other clients see no change and keep `herdr_wait`.
 
 `events/list` offers one event, `terminal.status`, for a terminal that becomes `idle`, `done`,
-`blocked` or `error`, exits, is lost, or is restarted. The payload names the terminal, its machine
-and parent, and the change; read details with `herdr_get` or `herdr_read`.
+`blocked` or `error`, changes blocked kind, exits, is lost, or is restarted. The payload names the terminal, its machine
+and parent, and the change; finished and lost events include exit reason and signal when available.
+Read details with `herdr_get` or `herdr_read`.
 
 Arguments name exactly one scope:
 
-- `{"terminal": "<id>"}`: one terminal, by address (`t3`, `m2/t1`), name, or `machine/name`.
+- `{"terminal": "<id>"}`: one terminal by its Core address (`t3` or `m2/t1`), as returned by `herdr_list`.
 - `{"children": true}`: the caller's (`HC_TERMINAL_ID`) direct children, on any machine.
 
 Replay: a `null` cursor starts from now. A stored cursor replays from an in-memory buffer of recent
@@ -128,15 +129,15 @@ occurrences. `truncated: true` with a fresh cursor means events may be missing (
 Core reconnect or missed events, or a cursor older than the buffer); resync with `herdr_list` /
 `herdr_get` and continue from the new cursor.
 
+Bootstrap polling or wait for the stream's `active` notification before launching helpers; the
+feed starts on the first poll or stream request, so earlier fast completions cannot be replayed.
+
 Delivery: `events/poll`, and `events/stream` (push) where `events/list` lists `push`. Webhook is
 not offered.
 
 Client support: see the [MCP client matrix](https://modelcontextprotocol.io/extensions/client-matrix).
-OpenCode v2.4.2 implements Beta push
-([anomalyco/opencode#65271](https://github.com/anomalyco/opencode/pull/65271)). The matrix lists
-ChatGPT as webhook-only, so it cannot use this server’s poll or push delivery. The official TypeScript
-SDK’s Events extension is still under review ([typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209));
-the server protocol here is checked with synthetic fixtures.
+The server protocol is checked with synthetic fixtures; interoperability with specific clients has
+not been verified.
 
 ## How an agent is meant to use it
 
