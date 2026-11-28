@@ -41,6 +41,8 @@ export interface HcClientOptions {
   session?: string;
   /** The protocol generation we speak. */
   generation?: number;
+  onNotification?: (method: string, params: unknown) => void;
+  onClose?: (error: Error) => void;
 }
 
 export interface HelloResult {
@@ -117,6 +119,7 @@ export class HcClient {
         p.reject(new Error(`${p.method}: connection to herdr-core lost: ${why}`));
       }
       this.pending.clear();
+      this.opts.onClose?.(new Error(why));
     });
 
     try {
@@ -141,13 +144,16 @@ export class HcClient {
 
   private onLine(line: string) {
     if (!line.trim()) return;
-    let msg: { id?: number; result?: unknown; error?: HcError };
+    let msg: { id?: number; method?: string; params?: unknown; result?: unknown; error?: HcError };
     try {
       msg = JSON.parse(line);
     } catch {
       return; // not ours: hc may print a note
     }
-    if (typeof msg.id !== "number") return; // a notification; events aren't subscribed here
+    if (typeof msg.id !== "number") {
+      if (typeof msg.method === "string") this.opts.onNotification?.(msg.method, msg.params);
+      return;
+    }
     const p = this.pending.get(msg.id);
     if (!p) return;
     this.pending.delete(msg.id);
@@ -179,6 +185,8 @@ export class HcClient {
     this.child = null;
     this.ready = null;
     this.hello = null;
+    for (const p of this.pending.values()) p.reject(new Error(`${p.method}: connection closed`));
+    this.pending.clear();
     if (child) {
       child.stdin.end();
       child.kill();

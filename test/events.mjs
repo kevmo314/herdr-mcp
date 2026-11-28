@@ -1,0 +1,462 @@
+import assert from "node:assert/strict";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { spawn } from "node:child_process";
+import {
+  mkdtempSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+  existsSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
+
+const home = mkdtempSync(join(tmpdir(), "herdr-events-"));
+const pids = join(home, "pids"),
+  script = join(home, "fixture.json");
+const snapshot = {
+  seq: 10,
+  terminals: [
+    {
+      address: "t1",
+      name: "alpha",
+      parent: "t3",
+      status: { state: "working" },
+    },
+    {
+      address: "m2/t1",
+      name: "remote",
+      parent: "t3",
+      status: { state: "working" },
+    },
+    {
+      address: "t9",
+      name: "other",
+      parent: null,
+      status: { state: "working" },
+    },
+  ],
+};
+const event = (seq, terminal, type, data) => ({
+  method: "event",
+  params: { seq, terminal, type, data },
+});
+writeFileSync(
+  script,
+  JSON.stringify({
+    snapshot,
+    steps: [
+      [{ method: "heartbeat", params: { seq: 100 } }],
+      [
+        event(11, "t1", "status", { status: { state: "done" } }),
+        event(12, "t1", "status", { status: null }),
+        event(13, "t1", "finished", {
+          exit_code: 0,
+          signal: null,
+          reason: "exited",
+          finished_ms: Date.now() - 60000,
+        }),
+        event(14, "m2/t1", "status", {
+          status: { state: "blocked", kind: "question" },
+        }),
+      ],
+      [
+        {
+          method: "missed",
+          params: { seq: 20, terminals: snapshot.terminals },
+        },
+      ],
+      [event(21, "t1", "status", { status: { state: "idle" } })],
+      [
+        event(22, "t1", "restarted", {
+          address: "t1",
+          name: "alpha",
+          parent: "t3",
+          status: { state: "working" },
+        }),
+        event(23, "t1", "status", { status: { state: "idle" } }),
+      ],
+      Array.from({ length: 1001 }, (_, i) =>
+        event(24 + i, "t1", "status", {
+          status: { state: i % 2 ? "idle" : "blocked" },
+        }),
+      ),
+      { exit: true },
+    ],
+  }),
+);
+const env = {
+  HOME: home,
+  XDG_CONFIG_HOME: join(home, "config"),
+  XDG_DATA_HOME: join(home, "data"),
+  XDG_CACHE_HOME: join(home, "cache"),
+  PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+  HERDR_MCP_HC: resolve("test/fake-hc.mjs"),
+  FAKE_CORE_SCRIPT: script,
+  FAKE_CORE_PIDS: pids,
+  HC_TERMINAL_ID: "t3",
+  HERDR_MCP_EVENTS: "1",
+};
+const meta = {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientCapabilities": {},
+};
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function server(extra = {}) {
+  const child = spawn(process.execPath, [resolve("dist/index.js")], {
+    env: { ...env, ...extra },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let errors = "",
+    id = 0;
+  const pending = new Map(),
+    notes = [];
+  child.stderr.on("data", (data) => {
+    errors += data;
+  });
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      pending.get(msg.id)(msg);
+      pending.delete(msg.id);
+    } else notes.push(msg);
+  });
+  return {
+    child,
+    notes,
+    send(method, params = {}, requestId = ++id) {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: requestId,
+          method,
+          params: { _meta: meta, ...params },
+        }) + "\n",
+      );
+      return new Promise((resolve) => pending.set(requestId, resolve));
+    },
+    notify(method, params) {
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n",
+      );
+    },
+    async close() {
+      child.stdin.end();
+      if (child.exitCode === null)
+        await Promise.race([
+          once(child, "exit"),
+          pause(3000).then(() => {
+            child.kill();
+            throw Error(`server did not exit: ${errors}`);
+          }),
+        ]);
+    },
+  };
+}
+async function waitFor(predicate, label, attempts = 100) {
+  for (let i = 0; i < attempts; i++) {
+    if (predicate()) return;
+    await pause(20);
+  }
+  throw Error(`Timed out: ${label}`);
+}
+const s = server();
+try {
+  const discover = await s.send("server/discover");
+  assert.deepEqual(
+    discover.result.capabilities.extensions["io.modelcontextprotocol/events"],
+    {},
+  );
+  const listing = await s.send("events/list");
+  assert.deepEqual(listing.result.events[0].delivery, ["poll", "push"]);
+  const args = { name: "terminal.status", arguments: { terminal: "alpha" } };
+  const initial = await s.send("events/poll", args);
+  assert.equal(initial.result.events.length, 0);
+  assert.ok(existsSync(pids + ".feed"));
+  const feed = Number(readFileSync(pids + ".feed", "utf8"));
+  const children = await s.send("events/poll", {
+    name: args.name,
+    arguments: { children: true },
+  });
+  const other = await s.send("events/poll", {
+    ...args,
+    arguments: { terminal: "t9" },
+    cursor: initial.result.cursor,
+  });
+  assert.equal(other.error.code, -32602);
+  assert.equal(
+    (await s.send("events/poll", { ...args, arguments: {} })).error.code,
+    -32602,
+  );
+  assert.equal(
+    (
+      await s.send("events/poll", {
+        ...args,
+        arguments: { terminal: "missing" },
+      })
+    ).error.code,
+    -32023,
+  );
+  const streamId = 801;
+  const secondStream = 802;
+  void s.send(
+    "events/stream",
+    {
+      name: args.name,
+      arguments: { children: true },
+      cursor: children.result.cursor,
+      heartbeatMs: 5000,
+    },
+    secondStream,
+  );
+  await waitFor(
+    () =>
+      s.notes.some(
+        (n) =>
+          n.params?._meta?.["io.modelcontextprotocol/subscriptionId"] ===
+          secondStream,
+      ),
+    "second stream active",
+  );
+  void s.send(
+    "events/stream",
+    { ...args, cursor: initial.result.cursor },
+    streamId,
+  );
+  await waitFor(
+    () => s.notes.some((n) => n.method === "notifications/events/active"),
+    "stream active",
+  );
+  process.kill(feed, "SIGUSR1");
+  await pause(60);
+  const afterHeartbeat = await s.send("events/poll", {
+    ...args,
+    cursor: initial.result.cursor,
+  });
+  process.kill(feed, "SIGUSR1");
+  await waitFor(
+    () =>
+      s.notes.filter(
+        (n) =>
+          n.method === "notifications/events/event" &&
+          n.params._meta["io.modelcontextprotocol/subscriptionId"] === streamId,
+      ).length === 2,
+    "stream events",
+  );
+  const poll = await s.send("events/poll", {
+    ...args,
+    cursor: afterHeartbeat.result.cursor,
+    maxEvents: 1,
+  });
+  assert.equal(poll.result.events[0].data.status, "done");
+  assert.equal(poll.result.hasMore, true);
+  const next = await s.send("events/poll", {
+    ...args,
+    cursor: poll.result.cursor,
+  });
+  assert.equal(next.result.events[0].data.change, "finished");
+  const remote = await s.send("events/poll", {
+    name: args.name,
+    arguments: { children: true },
+    cursor: children.result.cursor,
+  });
+  assert.deepEqual(
+    remote.result.events.map((e) => e.data.terminal),
+    ["t1", "t1", "m2/t1"],
+  );
+  const age = await s.send("events/poll", {
+    ...args,
+    cursor: initial.result.cursor,
+    maxAgeMs: 10000,
+  });
+  assert.equal(age.result.truncated, true);
+  assert.deepEqual(
+    age.result.events.map((e) => e.data.change),
+    ["status"],
+  );
+  const ageId = 803;
+  void s.send(
+    "events/stream",
+    { ...args, cursor: initial.result.cursor, maxAgeMs: 10000 },
+    ageId,
+  );
+  await waitFor(
+    () =>
+      s.notes.some(
+        (n) =>
+          n.method === "notifications/events/event" &&
+          n.params._meta["io.modelcontextprotocol/subscriptionId"] === ageId,
+      ),
+    "maxAge replay",
+  );
+  const ageNotes = s.notes.filter(
+    (n) => n.params._meta["io.modelcontextprotocol/subscriptionId"] === ageId,
+  );
+  assert.equal(ageNotes[0].method, "notifications/events/active");
+  assert.equal(ageNotes[0].params.truncated, true);
+  assert.equal(ageNotes[1].params.data.change, "status");
+  await waitFor(
+    () =>
+      s.notes.some(
+        (n) =>
+          n.method === "notifications/events/heartbeat" &&
+          n.params._meta["io.modelcontextprotocol/subscriptionId"] ===
+            secondStream,
+      ),
+    "stream heartbeat",
+    400,
+  );
+  s.notify("notifications/cancelled", { requestId: ageId });
+  s.notify("notifications/cancelled", { requestId: streamId });
+  await pause(100);
+  const count = s.notes.filter(
+    (n) =>
+      n.params._meta["io.modelcontextprotocol/subscriptionId"] === streamId,
+  ).length;
+  process.kill(feed, "SIGUSR1");
+  await pause(100);
+  assert.equal(
+    s.notes.filter(
+      (n) =>
+        n.params._meta["io.modelcontextprotocol/subscriptionId"] === streamId,
+    ).length,
+    count,
+  );
+  await waitFor(
+    () =>
+      s.notes.some(
+        (n) =>
+          n.method === "notifications/events/active" &&
+          n.params.truncated &&
+          n.params._meta["io.modelcontextprotocol/subscriptionId"] ===
+            secondStream,
+      ),
+    "second stream gap",
+  );
+  const missed = await s.send("events/poll", {
+    ...args,
+    cursor: next.result.cursor,
+  });
+  assert.equal(missed.result.truncated, true);
+  assert.equal(missed.result.events.length, 0);
+  process.kill(feed, "SIGUSR1");
+  await pause(100);
+  const beforeReconnect = await s.send("events/poll", {
+    ...args,
+    cursor: missed.result.cursor,
+  });
+  assert.equal(beforeReconnect.result.events[0].data.status, "idle");
+  process.kill(feed, "SIGUSR1");
+  await pause(100);
+  const restarted = await s.send("events/poll", {
+    ...args,
+    cursor: beforeReconnect.result.cursor,
+  });
+  assert.deepEqual(
+    restarted.result.events.map((e) => e.data.change),
+    ["restarted", "status"],
+  );
+  process.kill(feed, "SIGUSR1");
+  await pause(100);
+  const evicted = await s.send("events/poll", {
+    ...args,
+    cursor: restarted.result.cursor,
+  });
+  assert.equal(evicted.result.truncated, true);
+  process.kill(feed, "SIGUSR1");
+  await waitFor(
+    () => Number(readFileSync(pids + ".feed", "utf8")) !== feed,
+    "reconnect",
+  );
+  const reconnected = await s.send("events/poll", {
+    ...args,
+    cursor: beforeReconnect.result.cursor,
+  });
+  assert.equal(reconnected.result.truncated, true);
+  s.notify("notifications/cancelled", { requestId: secondStream });
+  const wrong = await s.send("events/list", {
+    _meta: { ...meta, "io.modelcontextprotocol/protocolVersion": "2025-11-25" },
+  });
+  assert.equal(wrong.error.code, -32022);
+  const tools = await s.send("tools/list");
+  assert.ok(tools.result.tools.some((t) => t.name === "herdr_list"));
+  const called = await s.send("tools/call", {
+    name: "herdr_list",
+    arguments: {},
+  });
+  assert.equal(called.result.isError, undefined);
+  const off = server({ HERDR_MCP_EVENTS: "0" });
+  try {
+    const offDiscover = await off.send("server/discover");
+    assert.equal(
+      offDiscover.result.capabilities.extensions?.[
+        "io.modelcontextprotocol/events"
+      ],
+      undefined,
+    );
+    assert.equal((await off.send("events/list")).error.code, -32601);
+  } finally {
+    await off.close();
+  }
+  const legacy = server();
+  try {
+    const initialized = await legacy.send("initialize", {
+      _meta: undefined,
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "fixture", version: "1" },
+    });
+    assert.equal(
+      initialized.result.capabilities.extensions?.[
+        "io.modelcontextprotocol/events"
+      ],
+      undefined,
+    );
+    legacy.notify("notifications/initialized", {});
+    assert.equal(
+      (await legacy.send("events/list", { _meta: undefined })).error.code,
+      -32601,
+    );
+    assert.ok(
+      (await legacy.send("tools/list", { _meta: undefined })).result.tools
+        .length,
+    );
+  } finally {
+    await legacy.close();
+  }
+  const sdk = new Client({ name: "fixture-sdk", version: "1" });
+  const sdkTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: [resolve("dist/index.js")],
+    env,
+  });
+  try {
+    await sdk.connect(sdkTransport);
+    assert.ok(
+      (await sdk.listTools()).tools.some((t) => t.name === "herdr_list"),
+    );
+    const result = await sdk.callTool({ name: "herdr_list", arguments: {} });
+    assert.notEqual(result.isError, true);
+  } finally {
+    await sdk.close();
+  }
+  console.log("synthetic Events fixture passed");
+} finally {
+  await s.close();
+  if (existsSync(pids))
+    for (const pid of readFileSync(pids, "utf8")
+      .trim()
+      .split("\n")
+      .map(Number)) {
+      try {
+        process.kill(pid, 0);
+        throw Error(`fixture child ${pid} survived EOF`);
+      } catch (e) {
+        if (e.code !== "ESRCH") throw e;
+      }
+    }
+  rmSync(home, { recursive: true, force: true });
+}

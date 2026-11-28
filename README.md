@@ -56,6 +56,7 @@ claude mcp add herdr -- npx -y herdr-mcp
 | `HERDR_MCP_APP` | The `herdr-app` binary (default: `herdr-app` on `PATH`) |
 | `HC_SESSION` | The hc session to reach, as for `hc` itself |
 | `HC_TERMINAL_ID` | Set automatically inside a Herdr terminal. Passed as the caller, so terminals you start are your children and `herdr_wait` with `children` works. |
+| `HERDR_MCP_EVENTS` | `1` turns on [Events (experimental)](#events-experimental) for clients on MCP `2026-07-28`. Off by default. |
 
 ## Tools
 
@@ -105,6 +106,38 @@ Every one of these takes `on` to target a machine from `herdr_machines` (`hc mac
 | `herdr_app_do` | Run one: `space.new`, `tab.new`, `pane.split`, `agent.focus`, `tab.select`, ... |
 | `herdr_app_shot` | Save the window's last frame as a PNG |
 
+## Events (experimental)
+
+With `HERDR_MCP_EVENTS=1`, clients on MCP `2026-07-28` can subscribe to helper status
+changes through the [Events extension](https://modelcontextprotocol.io/extensions/events/overview)
+(`io.modelcontextprotocol/events`, Beta,
+[normative spec](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx)).
+It is advertised only in `server/discover`; other clients see no change and keep `herdr_wait`.
+
+`events/list` offers one event, `terminal.status`, for a terminal that becomes `idle`, `done`,
+`blocked` or `error`, exits, is lost, or is restarted. The payload names the terminal, its machine
+and parent, and the change; read details with `herdr_get` or `herdr_read`.
+
+Arguments name exactly one scope:
+
+- `{"terminal": "<id>"}`: one terminal, by address (`t3`, `m2/t1`), name, or `machine/name`.
+- `{"children": true}`: the caller's (`HC_TERMINAL_ID`) direct children, on any machine.
+
+Replay: a `null` cursor starts from now. A stored cursor replays from an in-memory buffer of recent
+occurrences. `truncated: true` with a fresh cursor means events may be missing (server restart,
+Core reconnect or missed events, or a cursor older than the buffer); resync with `herdr_list` /
+`herdr_get` and continue from the new cursor.
+
+Delivery: `events/poll`, and `events/stream` (push) where `events/list` lists `push`. Webhook is
+not offered.
+
+Client support: see the [MCP client matrix](https://modelcontextprotocol.io/extensions/client-matrix).
+OpenCode v2.4.2 implements Beta push
+([anomalyco/opencode#65271](https://github.com/anomalyco/opencode/pull/65271)). The matrix lists
+ChatGPT as webhook-only, so it cannot use this server’s poll or push delivery. The official TypeScript
+SDK’s Events extension is still under review ([typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209));
+the server protocol here is checked with synthetic fixtures.
+
 ## How an agent is meant to use it
 
 The server's instructions (sent to the client on connect) follow `hc --skill`:
@@ -124,7 +157,8 @@ The server's instructions (sent to the client on connect) follow `hc --skill`:
 ```sh
 npm install
 npm run dev          # tsx src/index.ts
-npm test             # build, then a stdio smoke test against the local core
+npm test             # build and run the synthetic Core fixtures
+npm run test:live    # build and run the smoke test against the local core
 ```
 
 `src/hc.ts` is the `hc connect` JSON-RPC client, `src/app.ts` wraps the `herdr-app` CLI, and
